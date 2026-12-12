@@ -139,6 +139,7 @@ constexpr QSize incomingPill(400, 116);
 constexpr int shareWidth = 392;
 constexpr int quickColumns = 3;
 constexpr qreal shellRadius = 30.0;
+constexpr qreal settingsShellRadius = 14.0;
 constexpr int panelWidth = 448;
 constexpr int maxPanelColumns = 4;
 constexpr int panelColumnWidth = 330;
@@ -150,6 +151,10 @@ enum class FileDropAction { Share, Convert, Ask };
 enum class FileDropMode { Ask, Split, Share, Convert };
 const auto converterPluginId = QStringLiteral("file-converter");
 enum class SettingsPage { Overview, Displays, Alerts, Devices, Updates, Plugins, PluginDetails, VideoBookmarks, Widgets, WidgetDetails };
+enum class PluginFilter { Installed, Available, Enabled, Disabled, All };
+enum class PluginSort { NameAsc, NameDesc, Status };
+enum class WidgetFilter { Active, Available, All };
+enum class WidgetSort { NameAsc, NameDesc, Status };
 enum class PanelCloseMode { MinimizeButton, ClickOutside, LeaveWindow };
 struct SettingsDestination {
     SettingsPage page;
@@ -462,13 +467,14 @@ void roundRect(QPainter &p, QRectF rect, const QColor &fill, qreal radius, const
 
 void paintIsland(QPainter &p, const QRect &damage, const QRectF &box, const Theme &theme,
                  qreal hover, qreal elevation, bool shadow,
-                 const QPainterPath *silhouette = nullptr, qreal shadowOpacity = 1)
+                 const QPainterPath *silhouette = nullptr, qreal shadowOpacity = 1,
+                 qreal maxRadius = shellRadius)
 {
     p.setCompositionMode(QPainter::CompositionMode_Source);
     p.fillRect(damage, Qt::transparent);
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
     p.setRenderHint(QPainter::Antialiasing);
-    const qreal radius = qMin(shellRadius, box.height() / 2.0);
+    const qreal radius = qMin(maxRadius, box.height() / 2.0);
     if (shadow) {
         // The opaque shell covers the shadows inside it. Blend only near its edges.
         const auto interior = box.toAlignedRect().adjusted(2, 2, -2, -2);
@@ -1379,6 +1385,14 @@ protected:
         animateTo(hover, 0.0, 150);
     }
 
+    void focusInEvent(QFocusEvent *event) override
+    {
+        focusVisible = event->reason() == Qt::TabFocusReason
+            || event->reason() == Qt::BacktabFocusReason || event->reason() == Qt::ShortcutFocusReason;
+        QAbstractButton::focusInEvent(event);
+        update();
+    }
+
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);
@@ -1386,7 +1400,8 @@ protected:
         const QRectF area(rect());
         const qreal hoverAmt = hover.currentValue().toReal();
         if (active) {
-            roundRect(p, area, theme.dark ? QColor(255, 255, 255, 16) : QColor(0, 0, 0, 11), 8);
+            roundRect(p, area, theme.dark ? QColor(255, 255, 255, 18) : QColor(0, 0, 0, 11), 8,
+                      theme.dark ? QColor(255, 255, 255, 16) : QColor(0, 0, 0, 10));
         } else if (hoverAmt > 0.01) {
             QColor fill = theme.dark ? QColor(255, 255, 255, qRound(10 * hoverAmt))
                                      : QColor(0, 0, 0, qRound(7 * hoverAmt));
@@ -1399,9 +1414,9 @@ protected:
         p.drawPixmap(QPointF(area.left() + 18 - iconSize.width() / 2.0, area.center().y() - iconSize.height() / 2.0), icon);
         p.restore();
         p.setFont(uiFont(12, active ? QFont::DemiBold : QFont::Normal));
-        drawCrispText(p, area.adjusted(33, 0, -8, 0), Qt::AlignLeft | Qt::AlignVCenter,
+        drawCrispText(p, area.adjusted(34, 0, -8, 0), Qt::AlignLeft | Qt::AlignVCenter,
                       title, active ? theme.foreground : theme.subtle);
-        if (hasFocus()) {
+        if (hasFocus() && focusVisible) {
             p.setBrush(Qt::NoBrush);
             p.setPen(QPen(theme.subtle, 1, Qt::DotLine));
             p.drawRoundedRect(area.adjusted(1, 1, -1, -1), 8, 8);
@@ -1413,6 +1428,193 @@ private:
     QString title;
     QString iconPath;
     bool active = false;
+    bool focusVisible = false;
+    Spring hover;
+};
+
+class WinLookBrandBadge final : public QWidget {
+public:
+    explicit WinLookBrandBadge(const Theme &theme, QWidget *parent = nullptr)
+        : QWidget(parent), theme(theme)
+    {
+        setFixedSize(26, 26);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        static const QIcon appLogo(QStringLiteral(":/assets/WinLook.ico"));
+        const QPixmap pix = appLogo.pixmap(size(), p.device()->devicePixelRatioF());
+        if (!pix.isNull()) {
+            p.drawPixmap(rect(), pix);
+            return;
+        }
+        roundRect(p, QRectF(rect()), theme.quick, 7,
+                  theme.dark ? QColor(255, 255, 255, 18) : QColor(0, 0, 0, 14));
+    }
+
+private:
+    Theme theme;
+};
+
+class SettingsAccordionHeader final : public QAbstractButton {
+public:
+    SettingsAccordionHeader(const Theme &theme, const QString &title, const QString &subtitle,
+                            bool expanded, int titleSize = 12, QWidget *parent = nullptr)
+        : QAbstractButton(parent), theme(theme), heading(title), detail(subtitle), titleSize(titleSize)
+    {
+        setText(title);
+        setAccessibleName(title);
+        setCheckable(true);
+        setChecked(expanded);
+        setFixedHeight(48);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::StrongFocus);
+        setAttribute(Qt::WA_Hover);
+        hover.onChange([this] { update(); });
+        connect(this, &QAbstractButton::clicked, this, [] { playClickSound(); });
+    }
+
+    void setSubtitle(const QString &value)
+    {
+        if (detail != value) {
+            detail = value;
+            update();
+        }
+    }
+
+protected:
+    void enterEvent(QEnterEvent *event) override
+    {
+        QAbstractButton::enterEvent(event);
+        animateTo(hover, 1.0, 120);
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        QAbstractButton::leaveEvent(event);
+        animateTo(hover, 0.0, 150);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF area(rect());
+        const qreal hoverAmt = hover.currentValue().toReal();
+        if (hoverAmt > 0.01) {
+            const QColor tint = theme.dark ? QColor(255, 255, 255, qRound(9 * hoverAmt))
+                                           : QColor(0, 0, 0, qRound(6 * hoverAmt));
+            roundRect(p, area.adjusted(-6, 1, 6, -1), tint, 8);
+        }
+        const QRectF titleBox(0, 6, qMax(1.0, area.width() - 28.0), 18);
+        p.setFont(uiFont(titleSize, QFont::DemiBold));
+        drawCrispText(p, titleBox, Qt::AlignLeft | Qt::AlignVCenter, heading, theme.foreground);
+        if (!detail.isEmpty()) {
+            const QRectF detailBox(0, 25, qMax(1.0, area.width() - 28.0), 17);
+            p.setFont(uiFont(10));
+            const QString elided = p.fontMetrics().elidedText(detail, Qt::ElideRight, int(detailBox.width()));
+            drawCrispText(p, detailBox, Qt::AlignLeft | Qt::AlignVCenter, elided, theme.subtle);
+        }
+        const qreal cx = area.right() - 10.0;
+        const qreal cy = area.center().y();
+        const qreal dy = isChecked() ? -2.2 : 2.2;
+        QColor chevronColor = hoverAmt > 0.2 ? theme.foreground : theme.subtle;
+        p.setPen(QPen(chevronColor, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.drawPolyline(QPolygonF({QPointF(cx - 4.0, cy - dy), QPointF(cx, cy + dy), QPointF(cx + 4.0, cy - dy)}));
+        if (hasFocus()) {
+            p.setPen(QPen(theme.subtle, 1, Qt::DotLine));
+            p.drawRoundedRect(area.adjusted(0.5, 1.5, -0.5, -1.5), 8, 8);
+        }
+    }
+
+private:
+    Theme theme;
+    QString heading;
+    QString detail;
+    int titleSize = 12;
+    Spring hover;
+};
+
+class FooterLinkButton final : public QAbstractButton {
+public:
+    FooterLinkButton(const Theme &theme, const QString &label, const QString &iconPath,
+                     const QString &accessible, QWidget *parent = nullptr)
+        : QAbstractButton(parent), theme(theme), iconPath(iconPath)
+    {
+        setText(label);
+        setAccessibleName(accessible);
+        setFixedHeight(28);
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::StrongFocus);
+        setAttribute(Qt::WA_Hover);
+        hover.onChange([this] { update(); });
+        connect(this, &QAbstractButton::clicked, this, [] { playClickSound(); });
+    }
+
+    void setLabel(const QString &label)
+    {
+        if (text() != label) {
+            setText(label);
+            updateGeometry();
+            update();
+        }
+    }
+
+    QSize sizeHint() const override
+    {
+        const QFontMetrics fm(uiFont(11, QFont::Medium));
+        return QSize(30 + fm.horizontalAdvance(text()) + 10, 28);
+    }
+
+protected:
+    void enterEvent(QEnterEvent *event) override
+    {
+        QAbstractButton::enterEvent(event);
+        animateTo(hover, 1.0, 120);
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        QAbstractButton::leaveEvent(event);
+        animateTo(hover, 0.0, 150);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF area(rect());
+        const qreal hoverAmt = hover.currentValue().toReal();
+        if (hoverAmt > 0.01) {
+            const QColor fill = theme.dark ? QColor(255, 255, 255, qRound(14 * hoverAmt))
+                                           : QColor(0, 0, 0, qRound(9 * hoverAmt));
+            roundRect(p, area, fill, 7);
+        }
+        const auto icon = designPixmap(iconPath, p.device()->devicePixelRatioF(), QSize(14, 14));
+        const auto iconSize = icon.deviceIndependentSize();
+        p.save();
+        p.setOpacity(0.76 + 0.24 * hoverAmt);
+        p.drawPixmap(QPointF(area.left() + 15.0 - iconSize.width() / 2.0, area.center().y() - iconSize.height() / 2.0), icon);
+        p.restore();
+        p.setFont(uiFont(11, QFont::Medium));
+        drawCrispText(p, area.adjusted(28, 0, -8, 0), Qt::AlignLeft | Qt::AlignVCenter,
+                      text(), hoverAmt > 0.35 ? theme.foreground : theme.subtle);
+        if (hasFocus()) {
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(theme.subtle, 1, Qt::DotLine));
+            p.drawRoundedRect(area.adjusted(1, 1, -1, -1), 7, 7);
+        }
+    }
+
+private:
+    Theme theme;
+    QString iconPath;
     Spring hover;
 };
 
@@ -1430,20 +1632,21 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         const QRectF area(rect());
-        const QColor wash = theme.dark ? QColor(255, 255, 255, 4) : QColor(0, 0, 0, 4);
+        const QColor wash = theme.dark ? QColor(0, 0, 0, 32) : QColor(0, 0, 0, 6);
         if (fullScreen) {
             p.fillRect(area, wash);
         } else {
             QPainterPath tint;
-            tint.addRoundedRect(area.adjusted(1, 1, shellRadius, -1), shellRadius - 1, shellRadius - 1);
+            tint.addRoundedRect(area.adjusted(1, 1, settingsShellRadius, settingsShellRadius),
+                                settingsShellRadius - 1, settingsShellRadius - 1);
             p.save();
             p.setClipRect(area);
             p.fillPath(tint, wash);
             p.restore();
         }
         p.setPen(QPen(theme.dark ? QColor(255, 255, 255, 14) : QColor(0, 0, 0, 12), 1));
-        p.drawLine(QPointF(width() - 0.5, fullScreen ? 0.0 : 12.0),
-                   QPointF(width() - 0.5, fullScreen ? double(height()) : double(height() - 12)));
+        p.drawLine(QPointF(width() - 0.5, fullScreen ? 0.0 : 1.0),
+                   QPointF(width() - 0.5, double(height())));
     }
 
 private:
@@ -1453,20 +1656,172 @@ private:
 
 class SettingsFooterPanel final : public QWidget {
 public:
-    explicit SettingsFooterPanel(const Theme &theme, QWidget *parent = nullptr)
-        : QWidget(parent), theme(theme)
+    explicit SettingsFooterPanel(const Theme &theme, bool fullScreen = false, QWidget *parent = nullptr)
+        : QWidget(parent), theme(theme), fullScreen(fullScreen)
     {}
+
+    void setFullScreen(bool value)
+    {
+        if (fullScreen != value) {
+            fullScreen = value;
+            update();
+        }
+    }
 
 protected:
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF area(rect());
+        const QColor wash = theme.dark ? QColor(0, 0, 0, 22) : QColor(0, 0, 0, 4);
+        if (fullScreen) {
+            p.fillRect(area, wash);
+        } else {
+            QPainterPath tint;
+            tint.addRoundedRect(area.adjusted(1, -settingsShellRadius, -1, -1),
+                                settingsShellRadius - 1, settingsShellRadius - 1);
+            p.save();
+            p.setClipRect(area);
+            p.fillPath(tint, wash);
+            p.restore();
+        }
         p.setPen(QPen(theme.dark ? QColor(255, 255, 255, 14) : QColor(0, 0, 0, 12), 1));
-        p.drawLine(QPointF(0.0, 0.5), QPointF(double(width()), 0.5));
+        p.drawLine(QPointF(fullScreen ? 0.0 : 1.0, 0.5),
+                   QPointF(fullScreen ? double(width()) : double(width() - 1), 0.5));
     }
 
 private:
     Theme theme;
+    bool fullScreen = false;
+};
+
+enum SettingsResizeEdge : unsigned {
+    ResizeNone   = 0,
+    ResizeLeft   = 1u << 0,
+    ResizeRight  = 1u << 1,
+    ResizeTop    = 1u << 2,
+    ResizeBottom = 1u << 3
+};
+
+class SettingsResizeHandle final : public QWidget {
+public:
+    SettingsResizeHandle(const Theme &theme, unsigned edges, const QString &accessible, QWidget *parent = nullptr)
+        : QWidget(parent), theme(theme), edges(edges)
+    {
+        setObjectName(QStringLiteral("SettingsResizeHandle"));
+        setAccessibleName(accessible);
+        setAttribute(Qt::WA_Hover);
+        setMouseTracking(true);
+        const bool corner = ((edges & (ResizeLeft | ResizeRight)) != 0) &&
+                            ((edges & (ResizeTop | ResizeBottom)) != 0);
+        if (corner)
+            setToolTip(QStringLiteral("Drag to resize · Double-click to reset"));
+        if ((edges == (ResizeLeft | ResizeTop)) || (edges == (ResizeRight | ResizeBottom)))
+            setCursor(Qt::SizeFDiagCursor);
+        else if ((edges == (ResizeRight | ResizeTop)) || (edges == (ResizeLeft | ResizeBottom)))
+            setCursor(Qt::SizeBDiagCursor);
+        else if (edges & (ResizeLeft | ResizeRight))
+            setCursor(Qt::SizeHorCursor);
+        else
+            setCursor(Qt::SizeVerCursor);
+        hide();
+    }
+
+    void setTheme(const Theme &next)
+    {
+        theme = next;
+        update();
+    }
+
+    std::function<void(unsigned, QPointF)> dragStarted;
+    std::function<void(QPointF)> dragMoved;
+    std::function<void()> dragEnded;
+    std::function<void()> resetRequested;
+
+protected:
+    void enterEvent(QEnterEvent *event) override
+    {
+        QWidget::enterEvent(event);
+        hovered = true;
+        update();
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        QWidget::leaveEvent(event);
+        hovered = false;
+        update();
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            dragging = true;
+            update();
+            if (dragStarted)
+                dragStarted(edges, event->globalPosition());
+            event->accept();
+            return;
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (dragging && (event->buttons() & Qt::LeftButton)) {
+            if (dragMoved)
+                dragMoved(event->globalPosition());
+            event->accept();
+            return;
+        }
+        QWidget::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (dragging && event->button() == Qt::LeftButton) {
+            dragging = false;
+            update();
+            if (dragEnded)
+                dragEnded();
+            event->accept();
+            return;
+        }
+        QWidget::mouseReleaseEvent(event);
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton &&
+            ((edges & (ResizeLeft | ResizeRight)) != 0) &&
+            ((edges & (ResizeTop | ResizeBottom)) != 0)) {
+            if (resetRequested)
+                resetRequested();
+            event->accept();
+            return;
+        }
+        QWidget::mouseDoubleClickEvent(event);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        if (edges != (ResizeRight | ResizeBottom))
+            return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        QColor grip = theme.subtle;
+        grip.setAlphaF(dragging ? 0.85f : hovered ? 0.72f : 0.34f);
+        p.setPen(QPen(grip, 1.35, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(4.5, 9.5), QPointF(9.5, 4.5));
+        p.drawLine(QPointF(7.5, 10.5), QPointF(10.5, 7.5));
+    }
+
+private:
+    Theme theme;
+    unsigned edges = ResizeNone;
+    bool hovered = false;
+    bool dragging = false;
 };
 
 class AlbumArt : public QWidget {
@@ -3675,9 +4030,15 @@ struct ControlCenter::State {
     int widgetCatalogScroll = 0;
     bool pluginSearchOpen = false;
     QString pluginSearchQuery;
+    PluginFilter pluginFilter = PluginFilter::Installed;
+    PluginSort pluginSort = PluginSort::NameAsc;
+    bool pluginToolbarCompact = false;
     QPointer<QLineEdit> pluginSearchInput;
     bool widgetSearchOpen = false;
     QString widgetSearchQuery;
+    WidgetFilter widgetFilter = WidgetFilter::All;
+    WidgetSort widgetSort = WidgetSort::NameAsc;
+    bool widgetToolbarCompact = false;
     QPointer<QLineEdit> widgetSearchInput;
     VideoBookmarks videoBookmarks{settings};
     QPointer<MotionButton> bookmarkButton;
@@ -3720,8 +4081,22 @@ struct ControlCenter::State {
     QWidget *moduleArea = nullptr;
     int settingsVisualColumns = 0;
     QWidget *settingsFooter = nullptr;
+    FooterLinkButton *settingsFullScreenButton = nullptr;
     QLabel *settingsStatus = nullptr;
     QToolButton *settingsReceipt = nullptr;
+    bool panelLayoutExpanded = false;
+    bool quickActionsExpanded = false;
+    bool advancedSettingsExpanded = false;
+    QPointer<SettingsAccordionHeader> panelLayoutHeader;
+    QPointer<SettingsAccordionHeader> quickActionsHeader;
+    QPointer<QLabel> shortcutModeHint;
+    std::array<SettingsResizeHandle *, 8> settingsResizeHandles{};
+    bool resizingSettings = false;
+    unsigned settingsResizeEdges = ResizeNone;
+    QPointF settingsResizeStartGlobal;
+    QSize settingsResizeStartSize;
+    int settingsCustomWidth = 0;
+    int settingsCustomHeight = 0;
     QAction *automaticUpdates = nullptr;
     QAction *startupUpdateCheck = nullptr;
     QAction *unsignedUpdates = nullptr;
@@ -4206,7 +4581,7 @@ struct ControlCenter::State {
                 closeDelay.start(430);
                 return;
             }
-            if (reveal.state() == QAbstractAnimation::Running ||
+            if (reveal.state() == QAbstractAnimation::Running || resizingSettings ||
                 selector || QApplication::activePopupWidget() || QApplication::activeModalWidget() ||
                 (volume.slider && volume.slider->isSliderDown()) || (focusSlider && focusSlider->isSliderDown()) ||
                 std::any_of(brightnessRows.cbegin(), brightnessRows.cend(),
@@ -4251,6 +4626,7 @@ struct ControlCenter::State {
                 discardConverter();
             if (std::exchange(settingsRefreshPending, false))
                 refreshSettingsPage();
+            updateSettingsResizeHandles();
             window->update(revealDamage);
             startOnboarding();
         });
@@ -5349,18 +5725,36 @@ struct ControlCenter::State {
                                 fill.isValid() ? fill : QColor(Qt::transparent), ink, size / 2);
     }
 
+    MotionButton *settingsBackButton()
+    {
+        auto *back = new MotionButton(theme, QStringLiteral("Back"), QSize(30, 30),
+                                      asset(theme, QStringLiteral("BackArrow"), true),
+                                      theme.quick, {}, 8);
+        back->setStroke(theme.cardOutline);
+        return back;
+    }
+
     QWidget *heading(bool isSettings)
     {
         auto *widget = new QWidget;
-        auto *layout = row(widget, 10);
-        widget->setFixedHeight(isSettings ? 36 : 47);
+        auto *layout = row(widget, isSettings ? 12 : 10);
         if (isSettings) {
-            auto *back = iconButton(QStringLiteral("Back"), QStringLiteral("BackArrow"), 30, Qt::transparent, {}, true);
-            layout->addWidget(back);
+            auto *back = settingsBackButton();
+            layout->addWidget(back, 0, Qt::AlignVCenter);
             QObject::connect(back, &QAbstractButton::clicked, window, [this] { changeView(View::Panel); });
-            layout->addWidget(textLabel(QStringLiteral("General"), 19, theme.foreground, QFont::DemiBold), 1);
+            auto *text = new QVBoxLayout;
+            text->setContentsMargins(0, 0, 0, 0);
+            text->setSpacing(3);
+            text->addWidget(textLabel(QStringLiteral("General"), 22, theme.foreground, QFont::Bold));
+            auto *subtitle = textLabel(QStringLiteral("Choose how WinLook opens and what appears in Control center."),
+                                       11, theme.subtle);
+            subtitle->setWordWrap(true);
+            subtitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            text->addWidget(subtitle);
+            layout->addLayout(text, 1);
             return widget;
         }
+        widget->setFixedHeight(47);
         auto *text = new QVBoxLayout;
         text->setSpacing(3);
         text->setAlignment(Qt::AlignVCenter);
@@ -8905,6 +9299,8 @@ struct ControlCenter::State {
                         store(QStringLiteral("SettingsColumns"), preferredSettingsColumns());
                     store(key, count);
                     button->setText(label);
+                    if (panelLayoutHeader)
+                        panelLayoutHeader->setSubtitle(panelLayoutSummary());
                     arrangeModules();
                     updateTrack();
                     place();
@@ -8915,11 +9311,24 @@ struct ControlCenter::State {
         return line;
     }
 
+    QWidget *settingsRowDivider(int verticalPadding = 8)
+    {
+        auto *wrap = new QWidget;
+        auto *layout = column(wrap, QMargins(0, verticalPadding, 0, verticalPadding), 0);
+        auto *line = new QWidget;
+        line->setFixedHeight(1);
+        const QColor color = theme.dark ? QColor(255, 255, 255, 14) : QColor(0, 0, 0, 12);
+        line->setStyleSheet(QStringLiteral("background: rgba(%1,%2,%3,%4);")
+                            .arg(color.red()).arg(color.green()).arg(color.blue()).arg(color.alpha()));
+        layout->addWidget(line);
+        return wrap;
+    }
+
     QVBoxLayout *settingsGroup(QVBoxLayout *parent, const QString &title, const QString &description, bool wrapText = false)
     {
-        auto *card = new Surface(theme.dark ? QColor("#212123") : QColor("#ffffff"), 14,
-                                 theme.dark ? QColor(255, 255, 255, 13) : QColor(0, 0, 0, 12));
-        auto *layout = column(card, QMargins(18, 16, 18, 16), 12);
+        auto *card = new Surface(theme.dark ? QColor("#212123") : QColor("#ffffff"), 12,
+                                 theme.dark ? QColor(255, 255, 255, 14) : QColor(0, 0, 0, 12));
+        auto *layout = column(card, QMargins(20, 16, 20, 16), 12);
         auto *header = new QVBoxLayout;
         header->setSpacing(3);
         auto *titleLabel = textLabel(title, 13, theme.foreground, QFont::DemiBold);
@@ -8935,6 +9344,85 @@ struct ControlCenter::State {
         layout->addLayout(header);
         parent->addWidget(card);
         return layout;
+    }
+
+    QWidget *inlineSegments(const QString &first, const QString &second, bool pickSecond,
+                            const QString &key)
+    {
+        auto *widget = new Surface(theme.dark ? QColor("#1b1b1d") : QColor("#f2f2ef"), 9,
+                                   theme.dark ? QColor(255, 255, 255, 18) : QColor(0, 0, 0, 15));
+        auto *layout = row(widget, 3);
+        layout->setContentsMargins(3, 3, 3, 3);
+        const QFontMetrics fm(uiFont(11, QFont::DemiBold));
+        const std::array labels{first, second};
+        for (int i = 0; i < 2; ++i) {
+            const bool selected = i == static_cast<int>(pickSecond);
+            const int width = fm.horizontalAdvance(labels[i]) + 24;
+            const QColor selectedFill = theme.dark ? QColor("#323236") : QColor("#ffffff");
+            auto *button = new MotionButton(theme, labels[i], QSize(width, 28), {},
+                selected ? selectedFill : QColor(Qt::transparent),
+                selected ? theme.foreground : theme.subtle, 6);
+            if (selected)
+                button->setStroke(theme.dark ? QColor(255, 255, 255, 22) : QColor(0, 0, 0, 16));
+            button->setCaption(labels[i], 11);
+            button->setCheckable(true);
+            button->setChecked(selected);
+            layout->addWidget(button);
+            QObject::connect(button, &QAbstractButton::clicked, window, [this, key, i] {
+                const int scrollPosition = preferences->verticalScrollBar()->value();
+                store(key, i != 0);
+                buildSettings();
+                place();
+                preferences->verticalScrollBar()->setValue(scrollPosition);
+            });
+        }
+        return widget;
+    }
+
+    QString panelLayoutSummary() const
+    {
+        int shownSections = 0;
+        for (const int index : layoutOrder(false)) {
+            if (!sectionVisible(index))
+                continue;
+            if (index == NetworkSection && !networkMeter.isEnabled())
+                continue;
+            if (index == PeripheralBatterySection && !pluginEnabled(peripheralBatteryPluginId))
+                continue;
+            if (index == YouTubeDownloaderSection && !pluginEnabled(youtubeDownloaderPluginId))
+                continue;
+            ++shownSections;
+        }
+        const int cols = preferredPanelColumns();
+        const QString colLabel = cols == 1 ? QStringLiteral("1 column") : QStringLiteral("%1 columns").arg(cols);
+        return QStringLiteral("%1 · %2 widget%3 shown")
+            .arg(colLabel).arg(shownSections).arg(shownSections == 1 ? QString() : QStringLiteral("s"));
+    }
+
+    QString quickActionsSummary() const
+    {
+        QStringList shown;
+        const bool bookmarksAvailable = pluginEnabled(videoBookmarksPluginId);
+        const bool screenToolsAvailable = pluginEnabled(screenToolsPluginId);
+        for (const int index : layoutOrder(true)) {
+            if (!quickVisible(index))
+                continue;
+            if (index == bookmarkTile && !bookmarksAvailable)
+                continue;
+            if ((index == eyedropperTile || index == ocrTile) && !screenToolsAvailable)
+                continue;
+            shown.append(QString::fromLatin1(quickNames[index]));
+        }
+        if (shown.isEmpty())
+            return QStringLiteral("No quick actions shown");
+        if (shown.size() == 1)
+            return QStringLiteral("Shown: %1").arg(shown.at(0));
+        if (shown.size() == 2)
+            return QStringLiteral("Shown: %1 and %2").arg(shown.at(0), shown.at(1));
+        if (shown.size() == 3)
+            return QStringLiteral("Shown: %1, %2, and %3").arg(shown.at(0), shown.at(1), shown.at(2));
+        return QStringLiteral("Shown: %1, %2, %3 +%4 more")
+            .arg(shown.at(0), shown.at(1), shown.at(2)).arg(shown.size() - 3);
     }
 
     QWidget *segments(const QString &first, const QString &second, bool pickSecond,
@@ -8999,6 +9487,10 @@ struct ControlCenter::State {
             QObject::connect(tile, &QAbstractButton::clicked, editor, [this, tile, quickActions, index, icon](bool shown) {
                 store(quickActions ? QStringLiteral("QuickVisible/%1").arg(index) : sectionVisibilityKey(index), shown);
                 tile->setVisibleInPanel(shown, icon);
+                if (!quickActions && panelLayoutHeader)
+                    panelLayoutHeader->setSubtitle(panelLayoutSummary());
+                else if (quickActions && quickActionsHeader)
+                    quickActionsHeader->setSubtitle(quickActionsSummary());
                 arrangeModules();
                 place();
             });
@@ -9270,16 +9762,59 @@ struct ControlCenter::State {
             : qMax(1, screen->availableGeometry().width() - 2 * padding);
     }
 
+    int availableSettingsHeight() const
+    {
+        const auto *screen = display ? display.data() : QGuiApplication::primaryScreen();
+        const int bannerHeight = incomingOffer.isEmpty() ? 0 : incomingPill.height();
+        if (!screen)
+            return defaultSettingsSquare;
+        const auto available = screen->availableGeometry();
+        if (isSettingsFullScreenActive())
+            return qMax(1, available.height() - bannerHeight);
+        const int winH = qMin(available.height(), qMax(160, available.height() - 12));
+        return qMax(1, winH - padding * 2 - bannerHeight);
+    }
+
     static constexpr int settingsGap = 16;
     static constexpr int settingsMargins = 24;
-    static constexpr int settingsSidebarWidth = 168;
+    static constexpr int settingsSidebarWidth = 180;
+    static constexpr int defaultSettingsSquare = 760;
+    static constexpr int minSettingsWidth = 540;
+    static constexpr int minSettingsHeight = 460;
     static constexpr int maxFullscreenSettingsContent = 1040;
+    static constexpr int maxOverviewSettingsContent = 720;
 
     bool hasSettingsSidebar() const { return onboarding != Onboarding::Preview; }
     int settingsSidebarSpace() const { return hasSettingsSidebar() ? settingsSidebarWidth : 0; }
 
+    QSize settingsWindowSize() const
+    {
+        const int maxW = availableSettingsWidth();
+        const int maxH = availableSettingsHeight();
+        if (isSettingsFullScreenActive())
+            return QSize(maxW, maxH);
+        const int savedW = settingsCustomWidth > 0 ? settingsCustomWidth
+                                                   : option(QStringLiteral("SettingsWidth"), 0).toInt();
+        const int savedH = settingsCustomHeight > 0 ? settingsCustomHeight
+                                                    : option(QStringLiteral("SettingsHeight"), 0).toInt();
+        if (savedW > 0 && savedH > 0) {
+            const int minW = qMin(minSettingsWidth, maxW);
+            const int minH = qMin(minSettingsHeight, maxH);
+            return QSize(qBound(minW, savedW, maxW), qBound(minH, savedH, maxH));
+        }
+        const int side = qMin(defaultSettingsSquare, qMin(maxW, maxH));
+        // Default to a clean 1:1 square on desktop monitors; only allow horizontal breathing room
+        // on ultra-short virtual displays (<640px tall) where 2-column detail panes still fit.
+        const int w = (maxH < 640 && maxW >= 720) ? qMin(maxW, 740) : side;
+        return QSize(qMax(1, w), qMax(1, side));
+    }
+
     int settingsPageSideMargin() const
     {
+        if (hasSettingsSidebar() && settingsPage == SettingsPage::Overview) {
+            const int viewportW = settingsViewportWidth(1);
+            return qMax(settingsMargins, (viewportW - maxOverviewSettingsContent) / 2);
+        }
         if (!isSettingsFullScreenActive())
             return settingsMargins;
         const int viewportW = qMax(1, availableSettingsWidth() - settingsSidebarSpace());
@@ -9288,15 +9823,16 @@ struct ControlCenter::State {
 
     int settingsViewportWidth(int count) const
     {
-        if (isSettingsFullScreenActive())
-            return qMax(1, availableSettingsWidth() - settingsSidebarSpace());
-        return settingsContentWidth(hasSettingsSidebar() ? uniformSettingsColumns() : count);
+        if (hasSettingsSidebar())
+            return qMax(1, settingsWindowSize().width() - settingsSidebarSpace());
+        return settingsContentWidth(count);
     }
 
     int availableSettingsColumns() const
     {
-        const int minimumCardWidth = hasSettingsSidebar() ? 260 : 320;
-        return qBound(1, (availableSettingsWidth() - settingsSidebarSpace() - 2 * settingsMargins + settingsGap)
+        const int minimumCardWidth = hasSettingsSidebar() ? 240 : 320;
+        const int totalWidth = hasSettingsSidebar() ? settingsWindowSize().width() : availableSettingsWidth();
+        return qBound(1, (totalWidth - settingsSidebarSpace() - 2 * settingsMargins + settingsGap)
                             / (minimumCardWidth + settingsGap), maxPanelColumns);
     }
 
@@ -9307,6 +9843,144 @@ struct ControlCenter::State {
         if (!hasSettingsSidebar())
             return 1;
         return qMax(settingsColumns(), qMin(2, availableSettingsColumns()));
+    }
+
+    void ensureSettingsResizeHandles()
+    {
+        if (settingsResizeHandles[0]) {
+            for (auto *handle : settingsResizeHandles)
+                handle->setTheme(theme);
+            return;
+        }
+        struct HandleSpec {
+            unsigned edges;
+            const char *name;
+        };
+        static constexpr std::array<HandleSpec, 8> specs{{
+            {ResizeLeft | ResizeTop,     "Resize top-left corner"},
+            {ResizeRight | ResizeTop,    "Resize top-right corner"},
+            {ResizeLeft | ResizeBottom,  "Resize bottom-left corner"},
+            {ResizeRight | ResizeBottom, "Resize bottom-right corner"},
+            {ResizeLeft,                 "Resize left edge"},
+            {ResizeRight,                "Resize right edge"},
+            {ResizeTop,                  "Resize top edge"},
+            {ResizeBottom,               "Resize bottom edge"},
+        }};
+        for (size_t i = 0; i < specs.size(); ++i) {
+            auto *handle = new SettingsResizeHandle(theme, specs[i].edges,
+                                                    QString::fromLatin1(specs[i].name), window);
+            handle->dragStarted = [this](unsigned edges, QPointF globalPos) {
+                beginSettingsResize(edges, globalPos);
+            };
+            handle->dragMoved = [this](QPointF globalPos) {
+                updateSettingsResize(globalPos);
+            };
+            handle->dragEnded = [this] {
+                endSettingsResize();
+            };
+            handle->resetRequested = [this] {
+                resetSettingsWindowSize();
+            };
+            settingsResizeHandles[i] = handle;
+        }
+    }
+
+    void updateSettingsResizeHandles()
+    {
+        if (!settingsResizeHandles[0])
+            return;
+        const bool active = view == View::Settings && hasSettingsSidebar() &&
+            !isSettingsFullScreenActive() && reveal.state() != QAbstractAnimation::Running;
+        if (!active) {
+            for (auto *handle : settingsResizeHandles)
+                handle->hide();
+            return;
+        }
+        const QRect box = shell;
+        const std::array<QRect, 8> rects{{
+            QRect(box.left() - 5,  box.top() - 5,     16, 16),                              // TopLeft
+            QRect(box.right() - 10, box.top() - 5,    16, 16),                              // TopRight
+            QRect(box.left() - 5,  box.bottom() - 10, 16, 16),                              // BottomLeft
+            QRect(box.right() - 13, box.bottom() - 13, 20, 20),                             // BottomRight (+grip)
+            QRect(box.left() - 4,  box.top() + 11,    8, qMax(0, box.height() - 22)),       // Left
+            QRect(box.right() - 3, box.top() + 11,    8, qMax(0, box.height() - 24)),       // Right
+            QRect(box.left() + 11, box.top() - 4,     qMax(0, box.width() - 22), 8),        // Top
+            QRect(box.left() + 11, box.bottom() - 3,  qMax(0, box.width() - 24), 8),        // Bottom
+        }};
+        for (size_t i = 0; i < settingsResizeHandles.size(); ++i) {
+            auto *handle = settingsResizeHandles[i];
+            handle->setGeometry(rects[i]);
+            handle->show();
+            handle->raise();
+        }
+    }
+
+    void beginSettingsResize(unsigned edges, QPointF globalPos)
+    {
+        if (view != View::Settings || !hasSettingsSidebar() || isSettingsFullScreenActive())
+            return;
+        closeDelay.stop();
+        openedViaShortcut = false;
+        resizingSettings = true;
+        settingsResizeEdges = edges;
+        settingsResizeStartGlobal = globalPos;
+        settingsResizeStartSize = shell.size();
+        settingsCustomWidth = settingsResizeStartSize.width();
+        settingsCustomHeight = settingsResizeStartSize.height();
+        sizeWindow(true);
+        positionChildren();
+    }
+
+    void updateSettingsResize(QPointF globalPos)
+    {
+        if (!resizingSettings)
+            return;
+        const QPointF delta = globalPos - settingsResizeStartGlobal;
+        int nextW = settingsResizeStartSize.width();
+        int nextH = settingsResizeStartSize.height();
+        if (settingsResizeEdges & ResizeRight)
+            nextW = settingsResizeStartSize.width() + qRound(delta.x() * 2.0);
+        else if (settingsResizeEdges & ResizeLeft)
+            nextW = settingsResizeStartSize.width() - qRound(delta.x() * 2.0);
+        if (settingsResizeEdges & ResizeBottom)
+            nextH = settingsResizeStartSize.height() + qRound(delta.y());
+        else if (settingsResizeEdges & ResizeTop)
+            nextH = settingsResizeStartSize.height() - qRound(delta.y());
+        const int maxW = availableSettingsWidth();
+        const int maxH = availableSettingsHeight();
+        nextW = qBound(qMin(minSettingsWidth, maxW), nextW, maxW);
+        nextH = qBound(qMin(minSettingsHeight, maxH), nextH, maxH);
+        if (nextW == settingsCustomWidth && nextH == settingsCustomHeight)
+            return;
+        settingsCustomWidth = nextW;
+        settingsCustomHeight = nextH;
+        positionChildren();
+        window->update();
+    }
+
+    void endSettingsResize()
+    {
+        if (!resizingSettings)
+            return;
+        resizingSettings = false;
+        settingsResizeEdges = ResizeNone;
+        store(QStringLiteral("SettingsWidth"), settingsCustomWidth);
+        store(QStringLiteral("SettingsHeight"), settingsCustomHeight);
+        place();
+    }
+
+    void resetSettingsWindowSize()
+    {
+        resizingSettings = false;
+        settingsResizeEdges = ResizeNone;
+        settingsCustomWidth = 0;
+        settingsCustomHeight = 0;
+        store(QStringLiteral("SettingsWidth"), 0);
+        store(QStringLiteral("SettingsHeight"), 0);
+        if (view == View::Settings && hasSettingsSidebar() && !isSettingsFullScreenActive()) {
+            buildSettings();
+            place();
+        }
     }
 
     int settingsContentWidth(int count) const
@@ -9395,13 +10069,24 @@ struct ControlCenter::State {
                 QStringLiteral("Shortcut · Toggle")};
     }
 
-    void addPillShortcutSettings(QVBoxLayout *layout)
+    void addKeyboardShortcutRow(QVBoxLayout *layout, bool showSubtitle)
     {
         auto *shortcut = actionButton(pillShortcut().toString(QKeySequence::NativeText));
         shortcut->setAccessibleName(QStringLiteral("Pill shortcut"));
-        auto *shortcutRow = row(nullptr, 8);
-        shortcutRow->addWidget(textLabel(QStringLiteral("Keyboard shortcut"), 12, theme.foreground), 1);
-        shortcutRow->addWidget(shortcut);
+        auto *shortcutRow = row(nullptr, 12);
+        if (showSubtitle) {
+            auto *labels = new QVBoxLayout;
+            labels->setContentsMargins(0, 0, 0, 0);
+            labels->setSpacing(2);
+            labels->addWidget(textLabel(QStringLiteral("Keyboard shortcut"), 12, theme.foreground, QFont::Medium));
+            auto *modeHint = textLabel(pillVisibilityLabels().at(int(pillVisibility())), 10, theme.subtle);
+            shortcutModeHint = modeHint;
+            labels->addWidget(modeHint);
+            shortcutRow->addLayout(labels, 1);
+        } else {
+            shortcutRow->addWidget(textLabel(QStringLiteral("Keyboard shortcut"), 12, theme.foreground), 1);
+        }
+        shortcutRow->addWidget(shortcut, 0, Qt::AlignVCenter);
         layout->addLayout(shortcutRow);
         QObject::connect(shortcut, &QToolButton::clicked, window, [this, shortcut] {
             QDialog dialog(window);
@@ -9439,10 +10124,14 @@ struct ControlCenter::State {
             if (dialog.exec() == QDialog::Accepted)
                 shortcut->setText(registeredShortcut.toString(QKeySequence::NativeText));
         });
+    }
+
+    void addPillVisibilitySettings(QVBoxLayout *layout)
+    {
         auto *mode = actionButton(pillVisibilityLabels().at(int(pillVisibility())));
         mode->setAccessibleName(QStringLiteral("Pill visibility"));
         auto *modeRow = row(nullptr, 8);
-        modeRow->addWidget(textLabel(QStringLiteral("Pill visibility"), 12, theme.foreground), 1);
+        modeRow->addWidget(textLabel(QStringLiteral("Pill visibility"), 12, theme.foreground, QFont::Medium), 1);
         modeRow->addWidget(mode);
         layout->addLayout(modeRow);
         const auto directKey = QStringLiteral("ShortcutOpensControlCenter");
@@ -9451,7 +10140,7 @@ struct ControlCenter::State {
                 store(directKey, enabled);
                 return true;
             }));
-        auto *hint = textLabel({}, 11, theme.subtle);
+        auto *hint = textLabel({}, 10, theme.subtle);
         hint->setWordWrap(true);
         layout->addWidget(hint);
         const auto updateHint = [this, hint] {
@@ -9479,12 +10168,20 @@ struct ControlCenter::State {
                     store(QStringLiteral("PillVisibility"), index);
                     shortcutSession = index != 0 && view != View::Compact;
                     mode->setText(label);
+                    if (shortcutModeHint)
+                        shortcutModeHint->setText(label);
                     updateHint();
                     applyPillVisibility();
                 }, int(pillVisibility()) == index);
             }
             popup->open(275, Qt::AlignRight);
         });
+    }
+
+    void addPillShortcutSettings(QVBoxLayout *layout)
+    {
+        addKeyboardShortcutRow(layout, false);
+        addPillVisibilitySettings(layout);
     }
 
     void addWindowSettings(QVBoxLayout *opening, bool preview = false)
@@ -9639,19 +10336,6 @@ struct ControlCenter::State {
         }
     }
 
-    void addLayoutSettings(QVBoxLayout &cards)
-    {
-        auto *quickGroup = settingsGroup(&cards, QStringLiteral("Quick actions"),
-            QStringLiteral("Click to show or hide. Drag to move."));
-        quickGroup->addWidget(layoutEditor(true));
-
-        auto *panelGroup = settingsGroup(&cards, QStringLiteral("Panel layout"),
-            QStringLiteral("Drag to reorder. Click to show or hide."));
-        panelGroup->addWidget(panelColumnChoice(false));
-        panelGroup->addWidget(panelColumnChoice(true));
-        panelGroup->addWidget(layoutEditor(false));
-    }
-
     void addUpdateSettings(QVBoxLayout &cards)
     {
         if (checkUpdates) {
@@ -9732,11 +10416,247 @@ struct ControlCenter::State {
         }
     }
 
+    void addAdvancedWindowSettings(QVBoxLayout *opening)
+    {
+        auto *windowModeRow = row(nullptr, 8);
+        windowModeRow->addWidget(textLabel(QStringLiteral("Settings window"), 12, theme.foreground, QFont::Medium), 1);
+        auto *windowModeButton = actionButton(settingsFullScreen() ? QStringLiteral("Full screen")
+                                                                   : QStringLiteral("Windowed"));
+        windowModeButton->setAccessibleName(QStringLiteral("Settings window mode"));
+        windowModeButton->setAccessibleDescription(windowModeButton->text());
+        windowModeRow->addWidget(windowModeButton);
+        opening->addLayout(windowModeRow);
+        QObject::connect(windowModeButton, &QToolButton::clicked, window, [this, windowModeButton] {
+            auto *popup = makeSelector(windowModeButton, QStringLiteral("Settings window"));
+            if (!popup)
+                return;
+            auto *list = popup->addList(2, 2);
+            popup->addChoice(list, QStringLiteral("Windowed"), [this] {
+                setSettingsFullScreen(false);
+            }, !settingsFullScreen());
+            popup->addChoice(list, QStringLiteral("Full screen"), [this] {
+                setSettingsFullScreen(true);
+            }, settingsFullScreen());
+            popup->open(210, Qt::AlignRight);
+        });
+        opening->addWidget(settingsToggle(QStringLiteral("Auto-suspend idle plugins"),
+            QStringLiteral("Unload unused plugin resources and trim RAM when idle"), {},
+            QStringLiteral("EnabledSwitch"), saveRamIdlePlugins(), [this](bool enabled) {
+                store(QStringLiteral("SaveRamIdlePlugins"), enabled);
+                if (enabled) {
+                    youtubeDownloader.releaseIdleResources();
+                    trimWorkingSet();
+                }
+                return true;
+            }));
+        opening->addWidget(settingsRowDivider(4));
+        addPillVisibilitySettings(opening);
+        opening->addWidget(settingsRowDivider(4));
+        opening->addWidget(settingsToggle(QStringLiteral("Run at startup"), QStringLiteral("Open WinLook when you sign in"),
+            {}, QStringLiteral("EnabledSwitch"), startsAtSignIn(), [this](bool enabled) {
+                if (setStartsAtSignIn(enabled))
+                    return true;
+                window->showStatus(QStringLiteral("Couldn’t update Windows startup"));
+                return false;
+            }));
+        opening->addWidget(settingsToggle(QStringLiteral("Hide on the main screen in fullscreen"), {},
+            {}, QStringLiteral("EnabledSwitch"), option(QStringLiteral("HidePillFullscreen"), false).toBool(),
+            [this](bool enabled) {
+                store(QStringLiteral("HidePillFullscreen"), enabled);
+                syncFullscreenCheck();
+                return true;
+            }));
+        opening->addWidget(settingsToggle(QStringLiteral("Hide from screenshots and recordings"),
+            QStringLiteral("Applies to Windows capture tools that support exclusion"), {},
+            QStringLiteral("EnabledSwitch"), captureExcluded(), [this](bool enabled) {
+                if (!setPillCaptureExcluded(window->winId(), enabled)) {
+                    window->showStatus(QStringLiteral("Windows couldn’t change capture visibility"));
+                    return false;
+                }
+                store(QStringLiteral("ExcludePillFromCapture"), enabled);
+                applyCapturePreference();
+                return true;
+            }));
+        opening->addWidget(settingsToggle(QStringLiteral("Always on top"), {}, {}, QStringLiteral("EnabledSwitch"),
+            QStringLiteral("AlwaysOnTop"), [this] {
+                applyPillStacking();
+                updatePinnedWindows();
+            }));
+        opening->addWidget(settingsToggle(QStringLiteral("OLED mode"), QStringLiteral("Point at the top-center pill to reveal it"),
+            {}, QStringLiteral("EnabledSwitch"), oledMode, [this](bool enabled) {
+                oledMode = enabled;
+                store(QStringLiteral("OledMode"), enabled);
+                for (auto *mirror : std::as_const(monitorPills))
+                    mirror->setOledMode(enabled);
+                return true;
+            }));
+        opening->addWidget(settingsToggle(QStringLiteral("WinLook sounds"), QStringLiteral("Button and slider feedback"),
+            {}, QStringLiteral("EnabledSwitch"), QStringLiteral("InterfaceSounds"), [this] {
+                uiSoundsEnabled = option(QStringLiteral("InterfaceSounds"), true).toBool();
+                if (!uiSoundsEnabled) {
+                    transferSounds.clear();
+                    transferSoundTimer.stop();
+                    sliderTick().stop();
+                    sliderSwipe().stop();
+                    PlaySoundW(nullptr, nullptr, 0);
+                }
+            }));
+        opening->addWidget(settingsRowDivider(4));
+        auto *replays = row(nullptr, 8);
+        auto *replay = actionButton(QStringLiteral("Replay welcome animation"));
+        replays->addWidget(replay);
+        QObject::connect(replay, &QToolButton::clicked, window, [this] {
+            changeView(View::Compact);
+            onboarding = Onboarding::Pending;
+            startOnboarding();
+        });
+        auto *replayWake = actionButton(QStringLiteral("Replay wake greeting"));
+        replays->addWidget(replayWake);
+        replays->addStretch();
+        opening->addLayout(replays);
+        QObject::connect(replayWake, &QToolButton::clicked, window, [this] {
+            changeView(View::Compact);
+            lastWakeGreeting.invalidate();
+            wakeDelay.start();
+        });
+    }
+
     void addSettingsOverview(QVBoxLayout &cards)
     {
-        addLayoutSettings(cards);
-        addWindowSettings(settingsGroup(&cards, QStringLiteral("Window and sound"), {}));
-        addPillShortcutSettings(settingsGroup(&cards, QStringLiteral("Pill shortcut"), {}));
+        const QColor cardFill = theme.dark ? QColor("#212123") : QColor("#ffffff");
+        const QColor cardBorder = theme.dark ? QColor(255, 255, 255, 14) : QColor(0, 0, 0, 12);
+
+        // Card 1: Open Control center
+        {
+            auto *card = new Surface(cardFill, 12, cardBorder);
+            auto *body = column(card, QMargins(22, 18, 22, 18), 0);
+            auto *title = textLabel(QStringLiteral("Open Control center"), 14, theme.foreground, QFont::DemiBold);
+            title->setContentsMargins(0, 0, 0, 14);
+            body->addWidget(title);
+
+            auto *openRow = row(nullptr, 12);
+            openRow->addWidget(textLabel(QStringLiteral("Open with"), 12, theme.foreground, QFont::Medium), 1);
+            openRow->addWidget(inlineSegments(QStringLiteral("Click to open"), QStringLiteral("Hover to open"),
+                                              hoverEnabled(), QStringLiteral("OpenOnHover")));
+            body->addLayout(openRow);
+
+            body->addWidget(settingsRowDivider(12));
+
+            const auto closeLabels = panelCloseModeLabels();
+            auto *closeRow = row(nullptr, 12);
+            auto *closeText = new QVBoxLayout;
+            closeText->setContentsMargins(0, 0, 0, 0);
+            closeText->setSpacing(2);
+            closeText->addWidget(textLabel(QStringLiteral("Close control center"), 12, theme.foreground, QFont::Medium));
+            auto *closeHint = textLabel({}, 10, theme.subtle);
+            closeHint->setWordWrap(true);
+            const auto updateCloseHint = [this, closeHint] {
+                const auto mode = panelCloseMode();
+                closeHint->setText(mode == PanelCloseMode::MinimizeButton
+                    ? QStringLiteral("Stays open until you press the minimize button or Escape.")
+                    : mode == PanelCloseMode::ClickOutside
+                        ? QStringLiteral("Closes when you click outside WinLook.")
+                        : QStringLiteral("Closes shortly after your pointer leaves WinLook."));
+            };
+            updateCloseHint();
+            closeText->addWidget(closeHint);
+            closeRow->addLayout(closeText, 1);
+            auto *closeButton = actionButton(closeLabels.at(int(panelCloseMode())));
+            closeButton->setAccessibleName(QStringLiteral("Close control center"));
+            closeButton->setAccessibleDescription(closeButton->text());
+            closeRow->addWidget(closeButton, 0, Qt::AlignVCenter);
+            body->addLayout(closeRow);
+            QObject::connect(closeButton, &QToolButton::clicked, window, [this, closeButton, closeLabels, updateCloseHint] {
+                auto *popup = makeSelector(closeButton, QStringLiteral("Close control center"));
+                if (!popup)
+                    return;
+                auto *list = popup->addList(int(closeLabels.size()), int(closeLabels.size()));
+                for (int index = 0; index < closeLabels.size(); ++index) {
+                    const auto label = closeLabels.at(index);
+                    popup->addChoice(list, label, [this, closeButton, label, index, updateCloseHint] {
+                        store(QStringLiteral("PanelCloseMode"), index);
+                        closeButton->setText(label);
+                        closeButton->setAccessibleDescription(label);
+                        updateCloseHint();
+                        if (dismissOnOutsideClick() && !window->isActiveWindow())
+                            activateWindowForOutsideClick();
+                        if (!dismissOnLeave())
+                            closeDelay.stop();
+                    }, int(panelCloseMode()) == index);
+                }
+                popup->open(240, Qt::AlignRight);
+            });
+
+            body->addWidget(settingsRowDivider(12));
+            addKeyboardShortcutRow(body, true);
+            cards.addWidget(card);
+        }
+
+        // Card 2: Customize Control center (collapsible Panel layout & Quick actions)
+        {
+            auto *card = new Surface(cardFill, 12, cardBorder);
+            auto *body = column(card, QMargins(22, 18, 22, 12), 0);
+            auto *title = textLabel(QStringLiteral("Customize Control center"), 14, theme.foreground, QFont::DemiBold);
+            title->setContentsMargins(0, 0, 0, 8);
+            body->addWidget(title);
+
+            auto *panelHeader = new SettingsAccordionHeader(theme, QStringLiteral("Panel layout"),
+                panelLayoutSummary(), panelLayoutExpanded, 12);
+            panelLayoutHeader = panelHeader;
+            body->addWidget(panelHeader);
+            QObject::connect(panelHeader, &QAbstractButton::clicked, window, [this] {
+                panelLayoutExpanded = !panelLayoutExpanded;
+                refreshSettingsPage();
+            });
+            if (panelLayoutExpanded) {
+                auto *sectionBody = new QWidget;
+                auto *sectionLayout = column(sectionBody, QMargins(0, 8, 0, 10), 10);
+                sectionLayout->addWidget(panelColumnChoice(false));
+                sectionLayout->addWidget(panelColumnChoice(true));
+                sectionLayout->addWidget(layoutEditor(false));
+                body->addWidget(sectionBody);
+            }
+
+            body->addWidget(settingsRowDivider(4));
+
+            auto *quickHeader = new SettingsAccordionHeader(theme, QStringLiteral("Quick actions"),
+                quickActionsSummary(), quickActionsExpanded, 12);
+            quickActionsHeader = quickHeader;
+            body->addWidget(quickHeader);
+            QObject::connect(quickHeader, &QAbstractButton::clicked, window, [this] {
+                quickActionsExpanded = !quickActionsExpanded;
+                refreshSettingsPage();
+            });
+            if (quickActionsExpanded) {
+                auto *sectionBody = new QWidget;
+                auto *sectionLayout = column(sectionBody, QMargins(0, 8, 0, 6), 10);
+                sectionLayout->addWidget(layoutEditor(true));
+                body->addWidget(sectionBody);
+            }
+            cards.addWidget(card);
+        }
+
+        // Card 3: Advanced settings (collapsible accordion card)
+        {
+            auto *card = new Surface(cardFill, 12, cardBorder);
+            auto *body = column(card, QMargins(22, 10, 22, 10), 0);
+            auto *advHeader = new SettingsAccordionHeader(theme, QStringLiteral("Advanced settings"),
+                QStringLiteral("Window behavior, privacy, sound, and pill preferences"),
+                advancedSettingsExpanded, 14);
+            body->addWidget(advHeader);
+            QObject::connect(advHeader, &QAbstractButton::clicked, window, [this] {
+                advancedSettingsExpanded = !advancedSettingsExpanded;
+                refreshSettingsPage();
+            });
+            if (advancedSettingsExpanded) {
+                body->addWidget(settingsRowDivider(8));
+                auto *advBody = new QWidget;
+                auto *advLayout = column(advBody, QMargins(0, 4, 0, 8), 10);
+                addAdvancedWindowSettings(advLayout);
+                body->addWidget(advBody);
+            }
+            cards.addWidget(card);
+        }
     }
 
     void buildSettingsSidebar()
@@ -9750,10 +10670,20 @@ struct ControlCenter::State {
             return;
         auto *bar = new SettingsSidebarPanel(theme, isSettingsFullScreenActive(), window);
         settingsSidebar = bar;
-        auto *layout = column(bar, QMargins(12, 22, 12, 14), 3);
+        auto *layout = column(bar, QMargins(14, 18, 14, 14), 4);
 
-        auto *title = textLabel(QStringLiteral("Settings"), 15, theme.foreground, QFont::DemiBold);
-        title->setContentsMargins(10, 0, 8, 12);
+        auto *brandRow = row(nullptr, 8);
+        brandRow->setContentsMargins(6, 0, 4, 6);
+        brandRow->addWidget(new WinLookBrandBadge(theme));
+        auto *brandLabel = textLabel(QStringLiteral("WINLOOK"), 9, theme.subtle, QFont::DemiBold);
+        auto brandFont = brandLabel->font();
+        brandFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.4);
+        brandLabel->setFont(brandFont);
+        brandRow->addWidget(brandLabel, 1);
+        layout->addLayout(brandRow);
+
+        auto *title = textLabel(QStringLiteral("Settings"), 17, theme.foreground, QFont::Bold);
+        title->setContentsMargins(6, 0, 6, 12);
         layout->addWidget(title);
 
         const auto addNav = [&](const QString &label, const QString &icon, bool active,
@@ -9789,7 +10719,6 @@ struct ControlCenter::State {
                        openSettingsPage(SettingsPage::Devices, 0);
                });
 
-        layout->addSpacing(12);
         const bool onPlugins = settingsPage == SettingsPage::Plugins ||
             settingsPage == SettingsPage::PluginDetails || settingsPage == SettingsPage::VideoBookmarks;
         addNav(QStringLiteral("Plugins"), QStringLiteral("LanDrop"),
@@ -9808,7 +10737,6 @@ struct ControlCenter::State {
                });
 
         if (checkUpdates) {
-            layout->addSpacing(12);
             addNav(QStringLiteral("Updates"), QStringLiteral("Repeat"),
                    settingsPage == SettingsPage::Updates, QStringLiteral("Open updates"),
                    [this] {
@@ -9818,14 +10746,6 @@ struct ControlCenter::State {
         }
 
         layout->addStretch();
-        auto *screenToggle = new SidebarNavItem(theme,
-            settingsFullScreen() ? QStringLiteral("Windowed") : QStringLiteral("Full screen"),
-            asset(theme, QStringLiteral("DeviceDesktop")), false,
-            QStringLiteral("Toggle settings full screen"));
-        QObject::connect(screenToggle, &QAbstractButton::clicked, window, [this] {
-            setSettingsFullScreen(!settingsFullScreen());
-        });
-        layout->addWidget(screenToggle);
         bar->setVisible(view == View::Settings);
     }
 
@@ -10917,6 +11837,7 @@ struct ControlCenter::State {
         catalogScroll = 0;
         pluginSearchOpen = false;
         pluginSearchQuery.clear();
+        pluginFilter = PluginFilter::Installed;
         openSettingsPage(SettingsPage::Plugins, 0);
         if (pluginCatalog.entries().isEmpty())
             pluginCatalog.refresh();
@@ -10927,6 +11848,7 @@ struct ControlCenter::State {
         widgetCatalogScroll = 0;
         widgetSearchOpen = false;
         widgetSearchQuery.clear();
+        widgetFilter = desktopWidgets.hasAnyActive() ? WidgetFilter::Active : WidgetFilter::All;
         openSettingsPage(SettingsPage::Widgets, 0);
     }
 
@@ -10988,71 +11910,80 @@ struct ControlCenter::State {
         return bundledPluginListing(id);
     }
 
+    QString settingsPageSubtitle() const
+    {
+        switch (settingsPage) {
+        case SettingsPage::Displays:
+            return QStringLiteral("Choose which displays show the pill and brightness sliders.");
+        case SettingsPage::Alerts:
+            return QStringLiteral("Manage Windows notifications, USB alerts, and battery reminders.");
+        case SettingsPage::Devices:
+            return QStringLiteral("Customize names and icons for connected USB devices.");
+        case SettingsPage::Plugins:
+            return QStringLiteral("Enable, disable, or configure bundled and optional plugins.");
+        case SettingsPage::Widgets:
+            return QStringLiteral("Pin live overlays to your desktop or over games.");
+        case SettingsPage::Updates:
+            return QStringLiteral("Manage automatic update checks and downloads.");
+        case SettingsPage::VideoBookmarks:
+            return QStringLiteral("Quick links saved from supported videos.");
+        case SettingsPage::PluginDetails:
+            return QStringLiteral("Manage plugin preferences and status.");
+        case SettingsPage::WidgetDetails:
+            return QStringLiteral("Customize desktop overlay style, placement, and metrics.");
+        case SettingsPage::Overview:
+            return QStringLiteral("Choose how WinLook opens and what appears in Control center.");
+        }
+        return {};
+    }
+
     QWidget *settingsPageHeading(const QString &title)
     {
         auto *header = new QWidget;
-        auto *layout = row(header, 10);
-        header->setFixedHeight(36);
-        auto *back = iconButton(QStringLiteral("Back"), QStringLiteral("BackArrow"), 30, Qt::transparent, {}, true);
-        layout->addWidget(back);
-        layout->addWidget(textLabel(title, 19, theme.foreground, QFont::DemiBold), 1);
+        auto *layout = row(header, 12);
+        auto *back = settingsBackButton();
+        layout->addWidget(back, 0, Qt::AlignVCenter);
+        auto *text = new QVBoxLayout;
+        text->setContentsMargins(0, 0, 0, 0);
+        text->setSpacing(3);
+        text->addWidget(textLabel(title, 22, theme.foreground, QFont::Bold));
+        const QString subtitle = settingsPageSubtitle();
+        if (!subtitle.isEmpty()) {
+            auto *sub = textLabel(subtitle, 11, theme.subtle);
+            sub->setWordWrap(true);
+            sub->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            text->addWidget(sub);
+        }
+        layout->addLayout(text, 1);
         QObject::connect(back, &QAbstractButton::clicked, window, [this] { returnToParentSettingsPage(); });
         if (settingsPage == SettingsPage::Plugins) {
-            auto *search = actionButton(QStringLiteral("Search"), pluginSearchOpen || !pluginSearchQuery.isEmpty());
-            search->setAccessibleName(QStringLiteral("Search plugins"));
-            search->setIcon(QIcon(asset(pluginSearchOpen || !pluginSearchQuery.isEmpty() ? paletteFor(!theme.dark) : theme,
-                                        QStringLiteral("Search"))));
-            search->setIconSize(QSize(15, 15));
-            search->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-            layout->addWidget(search);
-            QObject::connect(search, &QToolButton::clicked, window, [this] {
-                if (pluginSearchOpen && !pluginSearchQuery.isEmpty()) {
-                    pluginSearchQuery.clear();
-                    pluginSearchOpen = false;
-                } else {
-                    pluginSearchOpen = !pluginSearchOpen;
-                }
+            const bool browsingAvailable = pluginFilter == PluginFilter::Available;
+            auto *browse = actionButton(browsingAvailable ? QStringLiteral("Show installed")
+                                                          : QStringLiteral("Install more plugins"),
+                                        !browsingAvailable);
+            browse->setAccessibleName(browsingAvailable ? QStringLiteral("Show installed plugins")
+                                                        : QStringLiteral("Install more plugins"));
+            layout->addWidget(browse, 0, Qt::AlignVCenter);
+            QObject::connect(browse, &QToolButton::clicked, window, [this, browsingAvailable] {
+                pluginFilter = browsingAvailable ? PluginFilter::Installed : PluginFilter::Available;
                 refreshSettingsPage();
-                if (pluginSearchOpen && pluginSearchInput)
-                    pluginSearchInput->setFocus(Qt::OtherFocusReason);
             });
-            auto *disableUnused = actionButton(QStringLiteral("Disable unused"));
-            disableUnused->setAccessibleName(QStringLiteral("Disable unused plugins"));
-            disableUnused->setToolTip(QStringLiteral("Disable plugins not currently in use to save RAM"));
-            layout->addWidget(disableUnused);
-            QObject::connect(disableUnused, &QToolButton::clicked, window, [this] {
-                disableUnusedPlugins();
-            });
-            auto *refresh = actionButton(QStringLiteral("Refresh"));
-            refresh->setEnabled(!pluginCatalog.loading());
-            layout->addWidget(refresh);
-            QObject::connect(refresh, &QToolButton::clicked, window, [this] { pluginCatalog.refresh(); });
         } else if (settingsPage == SettingsPage::Widgets) {
-            auto *search = actionButton(QStringLiteral("Search"), widgetSearchOpen || !widgetSearchQuery.isEmpty());
-            search->setAccessibleName(QStringLiteral("Search widgets"));
-            search->setIcon(QIcon(asset(widgetSearchOpen || !widgetSearchQuery.isEmpty() ? paletteFor(!theme.dark) : theme,
-                                        QStringLiteral("Search"))));
-            search->setIconSize(QSize(15, 15));
-            search->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-            layout->addWidget(search);
-            QObject::connect(search, &QToolButton::clicked, window, [this] {
-                if (widgetSearchOpen && !widgetSearchQuery.isEmpty()) {
-                    widgetSearchQuery.clear();
-                    widgetSearchOpen = false;
-                } else {
-                    widgetSearchOpen = !widgetSearchOpen;
-                }
-                refreshSettingsPage();
-                if (widgetSearchOpen && widgetSearchInput)
-                    widgetSearchInput->setFocus(Qt::OtherFocusReason);
-            });
-            if (desktopWidgets.hasAnyActive()) {
-                auto *hideAll = actionButton(QStringLiteral("Hide all"));
-                hideAll->setAccessibleName(QStringLiteral("Hide all desktop widgets"));
-                layout->addWidget(hideAll);
-                QObject::connect(hideAll, &QToolButton::clicked, window, [this] {
-                    desktopWidgets.hideAll();
-                    syncPeripheralBatterySettings();
+            const bool browsingAvailable = widgetFilter == WidgetFilter::Available;
+            if (widgetFilter == WidgetFilter::Active) {
+                auto *addMore = actionButton(QStringLiteral("Add more widgets"), true);
+                addMore->setAccessibleName(QStringLiteral("Add more widgets"));
+                layout->addWidget(addMore, 0, Qt::AlignVCenter);
+                QObject::connect(addMore, &QToolButton::clicked, window, [this] {
+                    widgetFilter = WidgetFilter::Available;
+                    refreshSettingsPage();
+                });
+            } else if (browsingAvailable || desktopWidgets.hasAnyActive()) {
+                auto *showActive = actionButton(QStringLiteral("Show active"));
+                showActive->setAccessibleName(QStringLiteral("Show active widgets"));
+                layout->addWidget(showActive, 0, Qt::AlignVCenter);
+                QObject::connect(showActive, &QToolButton::clicked, window, [this] {
+                    widgetFilter = WidgetFilter::Active;
                     refreshSettingsPage();
                 });
             }
@@ -11173,10 +12104,116 @@ struct ControlCenter::State {
             : QString{};
     }
 
+    static QStringList pluginFilterLabels()
+    {
+        return {QStringLiteral("Installed"), QStringLiteral("Available"), QStringLiteral("Enabled"),
+                QStringLiteral("Disabled"), QStringLiteral("All")};
+    }
+
+    static QStringList pluginSortLabels()
+    {
+        return {QStringLiteral("Name A–Z"), QStringLiteral("Name Z–A"), QStringLiteral("Status")};
+    }
+
     void buildPlugins(QVBoxLayout *layout)
     {
         pluginSearchInput.clear();
         layout->addWidget(settingsPageHeading(QStringLiteral("Plugins")));
+
+        const int innerWidth = settingsViewportWidth(1) - 2 * settingsPageSideMargin();
+        pluginToolbarCompact = innerWidth < 500;
+        const auto filterLabels = pluginFilterLabels();
+        const auto sortLabels = pluginSortLabels();
+
+        auto *filterBtn = actionButton(QStringLiteral("Filter: %1").arg(filterLabels.at(int(pluginFilter))));
+        filterBtn->setAccessibleName(QStringLiteral("Filter plugins by status"));
+        filterBtn->setAccessibleDescription(filterLabels.at(int(pluginFilter)));
+        QObject::connect(filterBtn, &QToolButton::clicked, window, [this, filterBtn, filterLabels] {
+            auto *popup = makeSelector(filterBtn, QStringLiteral("Filter plugins"));
+            if (!popup)
+                return;
+            auto *choices = popup->addList(int(filterLabels.size()), int(filterLabels.size()));
+            for (int index = 0; index < filterLabels.size(); ++index) {
+                popup->addChoice(choices, filterLabels.at(index), [this, index] {
+                    pluginFilter = static_cast<PluginFilter>(index);
+                    refreshSettingsPage();
+                }, int(pluginFilter) == index);
+            }
+            popup->open(200, Qt::AlignLeft);
+        });
+
+        auto *sortBtn = actionButton(QStringLiteral("Sort: %1").arg(sortLabels.at(int(pluginSort))));
+        sortBtn->setAccessibleName(QStringLiteral("Sort plugins"));
+        sortBtn->setAccessibleDescription(sortLabels.at(int(pluginSort)));
+        QObject::connect(sortBtn, &QToolButton::clicked, window, [this, sortBtn, sortLabels] {
+            auto *popup = makeSelector(sortBtn, QStringLiteral("Sort plugins"));
+            if (!popup)
+                return;
+            auto *choices = popup->addList(int(sortLabels.size()), int(sortLabels.size()));
+            for (int index = 0; index < sortLabels.size(); ++index) {
+                popup->addChoice(choices, sortLabels.at(index), [this, index] {
+                    pluginSort = static_cast<PluginSort>(index);
+                    refreshSettingsPage();
+                }, int(pluginSort) == index);
+            }
+            popup->open(190, Qt::AlignLeft);
+        });
+
+        auto *search = actionButton(QStringLiteral("Search"), pluginSearchOpen || !pluginSearchQuery.isEmpty());
+        search->setAccessibleName(QStringLiteral("Search plugins"));
+        search->setIcon(QIcon(asset(pluginSearchOpen || !pluginSearchQuery.isEmpty() ? paletteFor(!theme.dark) : theme,
+                                    QStringLiteral("Search"))));
+        search->setIconSize(QSize(14, 14));
+        search->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        QObject::connect(search, &QToolButton::clicked, window, [this] {
+            if (pluginSearchOpen && !pluginSearchQuery.isEmpty()) {
+                pluginSearchQuery.clear();
+                pluginSearchOpen = false;
+            } else {
+                pluginSearchOpen = !pluginSearchOpen;
+            }
+            refreshSettingsPage();
+            if (pluginSearchOpen && pluginSearchInput)
+                pluginSearchInput->setFocus(Qt::OtherFocusReason);
+        });
+
+        auto *disableUnused = actionButton(QStringLiteral("Disable unused"));
+        disableUnused->setAccessibleName(QStringLiteral("Disable unused plugins"));
+        disableUnused->setToolTip(QStringLiteral("Disable plugins not currently in use to save RAM"));
+        QObject::connect(disableUnused, &QToolButton::clicked, window, [this] {
+            disableUnusedPlugins();
+        });
+
+        auto *refresh = actionButton(QStringLiteral("Refresh"));
+        refresh->setEnabled(!pluginCatalog.loading());
+        QObject::connect(refresh, &QToolButton::clicked, window, [this] { pluginCatalog.refresh(); });
+
+        auto *toolbar = new QWidget;
+        toolbar->setObjectName(QStringLiteral("PluginToolbar"));
+        if (pluginToolbarCompact) {
+            auto *tbCol = column(toolbar, {}, 8);
+            auto *row1 = row(nullptr, 6);
+            row1->addWidget(filterBtn);
+            row1->addWidget(sortBtn);
+            row1->addStretch(1);
+            tbCol->addLayout(row1);
+            auto *row2 = row(nullptr, 6);
+            row2->addWidget(search);
+            row2->addWidget(disableUnused);
+            row2->addWidget(refresh);
+            row2->addStretch(1);
+            tbCol->addLayout(row2);
+        } else {
+            auto *tbRow = row(toolbar, 6);
+            tbRow->addWidget(filterBtn);
+            tbRow->addWidget(sortBtn);
+            tbRow->addStretch(1);
+            tbRow->addWidget(search);
+            tbRow->addWidget(disableUnused);
+            tbRow->addWidget(refresh);
+        }
+        layout->addWidget(toolbar);
+
         QToolButton *clearSearch = nullptr;
         if (pluginSearchOpen || !pluginSearchQuery.isEmpty()) {
             auto *searchRow = new QWidget;
@@ -11193,6 +12230,13 @@ struct ControlCenter::State {
             searchLayout->addWidget(clearSearch);
             layout->addWidget(searchRow);
         }
+
+        const auto catalogStatus = pluginCatalog.loading() ? QStringLiteral("Checking GitHub for plugins…")
+                                                           : pluginCatalog.error();
+        if (!catalogStatus.isEmpty() &&
+            (pluginFilter == PluginFilter::Available || pluginFilter == PluginFilter::All))
+            addPluginDescription(layout, catalogStatus);
+
         QList<PluginEntry> entries;
         for (const auto &id : {QStringLiteral("landrop"), QStringLiteral("chrome-companion"),
                                QStringLiteral("desktop-lyrics"), converterPluginId, agentStatusPluginId, videoBookmarksPluginId,
@@ -11203,44 +12247,80 @@ struct ControlCenter::State {
             if (!managedPlugin(entry.id))
                 entries.append(entry);
         }
-        auto *groups = new QWidget;
-        const bool sideBySide = settingsPageColumns() == 2;
-        auto *split = new QBoxLayout(sideBySide ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom, groups);
-        split->setContentsMargins(0, 0, 0, 0);
-        split->setSpacing(settingsGap);
-        auto *installed = new QWidget;
-        installed->setObjectName(QStringLiteral("InstalledPlugins"));
-        auto *available = new QWidget;
-        available->setObjectName(QStringLiteral("AvailablePlugins"));
-        auto *installedCards = column(installed, {}, settingsGap);
-        auto *availableCards = column(available, {}, settingsGap);
-        installedCards->setAlignment(Qt::AlignTop);
-        availableCards->setAlignment(Qt::AlignTop);
-        installedCards->addWidget(textLabel(QStringLiteral("Installed"), 15, theme.foreground, QFont::Bold));
-        availableCards->addWidget(textLabel(QStringLiteral("Available"), 15, theme.foreground, QFont::Bold));
-        split->addWidget(installed, sideBySide ? 1 : 0);
-        split->addWidget(available, sideBySide ? 1 : 0);
-        const auto catalogStatus = pluginCatalog.loading() ? QStringLiteral("Checking GitHub for plugins…")
-                                                           : pluginCatalog.error();
-        if (!catalogStatus.isEmpty())
-            addPluginDescription(availableCards, catalogStatus);
+
+        QList<PluginEntry> filtered;
+        for (const auto &entry : entries) {
+            const bool isInstalled = pluginInstalled(entry.id);
+            const bool isEnabled = isInstalled && pluginEnabled(entry.id);
+            const bool keep = pluginFilter == PluginFilter::All
+                || (pluginFilter == PluginFilter::Installed && isInstalled)
+                || (pluginFilter == PluginFilter::Available && !isInstalled)
+                || (pluginFilter == PluginFilter::Enabled && isEnabled)
+                || (pluginFilter == PluginFilter::Disabled && isInstalled && !isEnabled);
+            if (keep)
+                filtered.append(entry);
+        }
+
+        const auto statusRank = [this](const PluginEntry &entry) {
+            if (!pluginInstalled(entry.id))
+                return 2;
+            return pluginEnabled(entry.id) ? 0 : 1;
+        };
+        std::stable_sort(filtered.begin(), filtered.end(), [&](const PluginEntry &a, const PluginEntry &b) {
+            if (pluginSort == PluginSort::NameDesc)
+                return QString::localeAwareCompare(a.name, b.name) > 0;
+            if (pluginSort == PluginSort::Status) {
+                const int ra = statusRank(a);
+                const int rb = statusRank(b);
+                if (ra != rb)
+                    return ra < rb;
+            }
+            return QString::localeAwareCompare(a.name, b.name) < 0;
+        });
+
+        auto *listPane = new QWidget;
+        listPane->setObjectName(QStringLiteral("PluginListPane"));
+        const bool twoCol = settingsPageColumns() == 2;
+        auto *listLayout = column(listPane, {}, settingsGap);
+        listLayout->setAlignment(Qt::AlignTop);
+        QWidget *gridHost = nullptr;
+        QGridLayout *grid = nullptr;
+        if (twoCol) {
+            gridHost = new QWidget;
+            grid = new QGridLayout(gridHost);
+            grid->setContentsMargins(0, 0, 0, 0);
+            grid->setHorizontalSpacing(settingsGap);
+            grid->setVerticalSpacing(settingsGap);
+            grid->setColumnStretch(0, 1);
+            grid->setColumnStretch(1, 1);
+            listLayout->addWidget(gridHost);
+        }
 
         struct FilterItem {
             QPointer<QWidget> card;
             QString haystack;
-            bool installed;
         };
         auto items = std::make_shared<QList<FilterItem>>();
-        int installedTotal = 0;
-        int availableTotal = 0;
-        for (const auto &entry : entries) {
+        for (const auto &entry : filtered) {
             const bool isInstalled = pluginInstalled(entry.id);
-            auto status = isInstalled ? installedPluginVersion(entry.id)
-                : bundledPlugin(entry.id) ? QStringLiteral("Bundled")
-                : optionalPlugin(entry.id) ? QStringLiteral("Separate plugin file") : entry.version;
-            if (isInstalled && !pluginEnabled(entry.id))
-                status = QStringLiteral("Disabled");
-            auto *card = settingsGroup(isInstalled ? installedCards : availableCards, entry.name, status);
+            const bool enabled = isInstalled && pluginEnabled(entry.id);
+            QString status;
+            if (isInstalled) {
+                const QString ver = installedPluginVersion(entry.id);
+                status = !enabled ? QStringLiteral("Disabled")
+                    : ver.isEmpty() ? QStringLiteral("Installed")
+                    : QStringLiteral("%1 · Installed").arg(ver);
+            } else {
+                status = bundledPlugin(entry.id) ? QStringLiteral("Bundled · Available")
+                    : optionalPlugin(entry.id) ? QStringLiteral("Separate plugin file")
+                    : entry.version.isEmpty() ? QStringLiteral("Available")
+                    : QStringLiteral("%1 · Available").arg(entry.version);
+            }
+            QVBoxLayout scratch;
+            auto *card = settingsGroup(&scratch, entry.name, status);
+            auto *cardWidget = card->parentWidget();
+            cardWidget->setObjectName(QStringLiteral("PluginCard"));
+            cardWidget->setProperty("pluginId", entry.id);
             addPluginDescription(card, entry.description);
             addPluginActivity(card, entry.id);
             auto *actions = new QWidget;
@@ -11248,7 +12328,6 @@ struct ControlCenter::State {
             if (!isInstalled) {
                 addPluginQuickAction(buttons, entry);
             } else if (managedPlugin(entry.id)) {
-                const bool enabled = pluginEnabled(entry.id);
                 auto *quickToggle = actionButton(enabled ? QStringLiteral("Disable") : QStringLiteral("Enable"));
                 quickToggle->setAccessibleName(QStringLiteral("%1 %2").arg(enabled ? QStringLiteral("Disable")
                                                                                    : QStringLiteral("Enable"), entry.name));
@@ -11271,50 +12350,77 @@ struct ControlCenter::State {
                 openSettingsPage(SettingsPage::PluginDetails, 0);
                 loadTransferHistory();
             });
-            if (isInstalled)
-                ++installedTotal;
-            else
-                ++availableTotal;
-            items->append({card->parentWidget(),
-                (entry.name + u' ' + entry.description + u' ' + entry.id).toCaseFolded(), isInstalled});
+            if (grid) {
+                const int idx = int(items->size());
+                grid->addWidget(cardWidget, idx / 2, idx % 2, Qt::AlignTop);
+            } else {
+                listLayout->addWidget(cardWidget);
+            }
+            items->append({cardWidget, (entry.name + u' ' + entry.description + u' ' + entry.id).toCaseFolded()});
         }
-        auto *installedEmpty = textLabel(QStringLiteral("No plugins installed."), 12, theme.subtle);
-        installedEmpty->setWordWrap(true);
-        installedCards->addWidget(installedEmpty);
-        auto *availableEmpty = textLabel(QStringLiteral("All available plugins are installed."), 12, theme.subtle);
-        availableEmpty->setWordWrap(true);
-        availableCards->addWidget(availableEmpty);
 
-        const auto applyFilter = [items, installedEmpty = QPointer<QLabel>(installedEmpty),
-                                  availableEmpty = QPointer<QLabel>(availableEmpty),
-                                  installedTotal, availableTotal,
+        auto *emptyBox = new QWidget;
+        auto *emptyLayout = column(emptyBox, QMargins(0, 8, 0, 0), 10);
+        auto *emptyLabel = textLabel({}, 12, theme.subtle);
+        emptyLabel->setWordWrap(true);
+        emptyLayout->addWidget(emptyLabel);
+        auto *emptyActionRow = row(nullptr, 8);
+        auto *showAllBtn = actionButton(QStringLiteral("Show all plugins"));
+        showAllBtn->setAccessibleName(QStringLiteral("Show all plugins"));
+        QObject::connect(showAllBtn, &QToolButton::clicked, window, [this] {
+            pluginFilter = PluginFilter::All;
+            refreshSettingsPage();
+        });
+        emptyActionRow->addWidget(showAllBtn);
+        emptyActionRow->addStretch();
+        emptyLayout->addLayout(emptyActionRow);
+        listLayout->addWidget(emptyBox);
+
+        const int totalInFilter = int(filtered.size());
+        const PluginFilter activeFilter = pluginFilter;
+        const auto applyFilter = [items, grid, gridHost = QPointer<QWidget>(gridHost),
+                                  emptyBox = QPointer<QWidget>(emptyBox),
+                                  emptyLabel = QPointer<QLabel>(emptyLabel),
+                                  showAllBtn = QPointer<QToolButton>(showAllBtn),
+                                  totalInFilter, activeFilter,
                                   clear = QPointer<QToolButton>(clearSearch)](const QString &raw) {
             const auto query = raw.trimmed().toCaseFolded();
             if (clear)
                 clear->setVisible(!query.isEmpty());
-            int shownInstalled = 0;
-            int shownAvailable = 0;
+            int shown = 0;
             for (const auto &item : *items) {
                 if (!item.card)
                     continue;
+                if (grid)
+                    grid->removeWidget(item.card);
                 const bool match = query.isEmpty() || item.haystack.contains(query);
                 item.card->setVisible(match);
                 if (match) {
-                    if (item.installed)
-                        ++shownInstalled;
-                    else
-                        ++shownAvailable;
+                    if (grid)
+                        grid->addWidget(item.card, shown / 2, shown % 2, Qt::AlignTop);
+                    ++shown;
                 }
             }
-            if (installedEmpty) {
-                installedEmpty->setText(query.isEmpty() ? QStringLiteral("No plugins installed.")
-                                                        : QStringLiteral("No matching installed plugins."));
-                installedEmpty->setVisible(query.isEmpty() ? installedTotal == 0 : shownInstalled == 0);
-            }
-            if (availableEmpty) {
-                availableEmpty->setText(query.isEmpty() ? QStringLiteral("All available plugins are installed.")
-                                                        : QStringLiteral("No matching available plugins."));
-                availableEmpty->setVisible(query.isEmpty() ? availableTotal == 0 : shownAvailable == 0);
+            if (gridHost)
+                gridHost->setVisible(shown > 0);
+            if (emptyBox && emptyLabel) {
+                if (!query.isEmpty()) {
+                    emptyLabel->setText(QStringLiteral("No matching plugins in this view."));
+                } else if (activeFilter == PluginFilter::Installed) {
+                    emptyLabel->setText(QStringLiteral("No plugins installed yet."));
+                } else if (activeFilter == PluginFilter::Available) {
+                    emptyLabel->setText(QStringLiteral("All available plugins are already installed."));
+                } else if (activeFilter == PluginFilter::Enabled) {
+                    emptyLabel->setText(QStringLiteral("No plugins are currently enabled."));
+                } else if (activeFilter == PluginFilter::Disabled) {
+                    emptyLabel->setText(QStringLiteral("No disabled plugins."));
+                } else {
+                    emptyLabel->setText(QStringLiteral("No plugins found."));
+                }
+                const bool isEmpty = query.isEmpty() ? totalInFilter == 0 : shown == 0;
+                emptyBox->setVisible(isEmpty);
+                if (showAllBtn)
+                    showAllBtn->setVisible(isEmpty && activeFilter != PluginFilter::All);
             }
         };
         applyFilter(pluginSearchQuery);
@@ -11333,13 +12439,118 @@ struct ControlCenter::State {
                 }
             });
         }
-        layout->addWidget(groups);
+        layout->addWidget(listPane);
+    }
+
+    static QStringList widgetFilterLabels()
+    {
+        return {QStringLiteral("Active"), QStringLiteral("Available"), QStringLiteral("All")};
+    }
+
+    static QStringList widgetSortLabels()
+    {
+        return {QStringLiteral("Name A–Z"), QStringLiteral("Name Z–A"), QStringLiteral("Status")};
     }
 
     void buildWidgets(QVBoxLayout *layout)
     {
         widgetSearchInput.clear();
         layout->addWidget(settingsPageHeading(QStringLiteral("Widgets")));
+
+        const int innerWidth = settingsViewportWidth(1) - 2 * settingsPageSideMargin();
+        widgetToolbarCompact = innerWidth < 460;
+        const auto filterLabels = widgetFilterLabels();
+        const auto sortLabels = widgetSortLabels();
+
+        auto *filterBtn = actionButton(QStringLiteral("Filter: %1").arg(filterLabels.at(int(widgetFilter))));
+        filterBtn->setAccessibleName(QStringLiteral("Filter widgets by status"));
+        filterBtn->setAccessibleDescription(filterLabels.at(int(widgetFilter)));
+        QObject::connect(filterBtn, &QToolButton::clicked, window, [this, filterBtn, filterLabels] {
+            auto *popup = makeSelector(filterBtn, QStringLiteral("Filter widgets"));
+            if (!popup)
+                return;
+            auto *choices = popup->addList(int(filterLabels.size()), int(filterLabels.size()));
+            for (int index = 0; index < filterLabels.size(); ++index) {
+                popup->addChoice(choices, filterLabels.at(index), [this, index] {
+                    widgetFilter = static_cast<WidgetFilter>(index);
+                    refreshSettingsPage();
+                }, int(widgetFilter) == index);
+            }
+            popup->open(190, Qt::AlignLeft);
+        });
+
+        auto *sortBtn = actionButton(QStringLiteral("Sort: %1").arg(sortLabels.at(int(widgetSort))));
+        sortBtn->setAccessibleName(QStringLiteral("Sort widgets"));
+        sortBtn->setAccessibleDescription(sortLabels.at(int(widgetSort)));
+        QObject::connect(sortBtn, &QToolButton::clicked, window, [this, sortBtn, sortLabels] {
+            auto *popup = makeSelector(sortBtn, QStringLiteral("Sort widgets"));
+            if (!popup)
+                return;
+            auto *choices = popup->addList(int(sortLabels.size()), int(sortLabels.size()));
+            for (int index = 0; index < sortLabels.size(); ++index) {
+                popup->addChoice(choices, sortLabels.at(index), [this, index] {
+                    widgetSort = static_cast<WidgetSort>(index);
+                    refreshSettingsPage();
+                }, int(widgetSort) == index);
+            }
+            popup->open(190, Qt::AlignLeft);
+        });
+
+        auto *search = actionButton(QStringLiteral("Search"), widgetSearchOpen || !widgetSearchQuery.isEmpty());
+        search->setAccessibleName(QStringLiteral("Search widgets"));
+        search->setIcon(QIcon(asset(widgetSearchOpen || !widgetSearchQuery.isEmpty() ? paletteFor(!theme.dark) : theme,
+                                    QStringLiteral("Search"))));
+        search->setIconSize(QSize(14, 14));
+        search->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        QObject::connect(search, &QToolButton::clicked, window, [this] {
+            if (widgetSearchOpen && !widgetSearchQuery.isEmpty()) {
+                widgetSearchQuery.clear();
+                widgetSearchOpen = false;
+            } else {
+                widgetSearchOpen = !widgetSearchOpen;
+            }
+            refreshSettingsPage();
+            if (widgetSearchOpen && widgetSearchInput)
+                widgetSearchInput->setFocus(Qt::OtherFocusReason);
+        });
+
+        QToolButton *hideAll = nullptr;
+        if (desktopWidgets.hasAnyActive()) {
+            hideAll = actionButton(QStringLiteral("Hide all"));
+            hideAll->setAccessibleName(QStringLiteral("Hide all desktop widgets"));
+            QObject::connect(hideAll, &QToolButton::clicked, window, [this] {
+                desktopWidgets.hideAll();
+                syncPeripheralBatterySettings();
+                refreshSettingsPage();
+            });
+        }
+
+        auto *toolbar = new QWidget;
+        toolbar->setObjectName(QStringLiteral("WidgetToolbar"));
+        if (widgetToolbarCompact) {
+            auto *tbCol = column(toolbar, {}, 8);
+            auto *row1 = row(nullptr, 6);
+            row1->addWidget(filterBtn);
+            row1->addWidget(sortBtn);
+            row1->addStretch(1);
+            tbCol->addLayout(row1);
+            auto *row2 = row(nullptr, 6);
+            row2->addWidget(search);
+            if (hideAll)
+                row2->addWidget(hideAll);
+            row2->addStretch(1);
+            tbCol->addLayout(row2);
+        } else {
+            auto *tbRow = row(toolbar, 6);
+            tbRow->addWidget(filterBtn);
+            tbRow->addWidget(sortBtn);
+            tbRow->addStretch(1);
+            tbRow->addWidget(search);
+            if (hideAll)
+                tbRow->addWidget(hideAll);
+        }
+        layout->addWidget(toolbar);
+
         QToolButton *clearSearch = nullptr;
         if (widgetSearchOpen || !widgetSearchQuery.isEmpty()) {
             auto *searchRow = new QWidget;
@@ -11357,44 +12568,64 @@ struct ControlCenter::State {
             layout->addWidget(searchRow);
         }
 
-        auto *groups = new QWidget;
-        const bool sideBySide = settingsPageColumns() == 2;
-        auto *split = new QBoxLayout(sideBySide ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom, groups);
-        split->setContentsMargins(0, 0, 0, 0);
-        split->setSpacing(settingsGap);
-        auto *activePane = new QWidget;
-        activePane->setObjectName(QStringLiteral("ActiveWidgets"));
-        auto *availablePane = new QWidget;
-        availablePane->setObjectName(QStringLiteral("AvailableWidgets"));
-        auto *activeCards = column(activePane, {}, settingsGap);
-        auto *availableCards = column(availablePane, {}, settingsGap);
-        activeCards->setAlignment(Qt::AlignTop);
-        availableCards->setAlignment(Qt::AlignTop);
-        activeCards->addWidget(textLabel(QStringLiteral("Active on desktop"), 15, theme.foreground, QFont::Bold));
-        availableCards->addWidget(textLabel(QStringLiteral("Available"), 15, theme.foreground, QFont::Bold));
-        split->addWidget(activePane, sideBySide ? 1 : 0);
-        split->addWidget(availablePane, sideBySide ? 1 : 0);
+        decltype(DesktopWidgets::catalog()) filtered;
+        for (const auto &entry : DesktopWidgets::catalog()) {
+            const bool active = desktopWidgets.isActive(entry.id);
+            const bool keep = widgetFilter == WidgetFilter::All
+                || (widgetFilter == WidgetFilter::Active && active)
+                || (widgetFilter == WidgetFilter::Available && !active);
+            if (keep)
+                filtered.append(entry);
+        }
+
+        std::stable_sort(filtered.begin(), filtered.end(), [&](const auto &a, const auto &b) {
+            if (widgetSort == WidgetSort::NameDesc)
+                return QString::localeAwareCompare(a.name, b.name) > 0;
+            if (widgetSort == WidgetSort::Status) {
+                const int ra = desktopWidgets.isActive(a.id) ? 0 : 1;
+                const int rb = desktopWidgets.isActive(b.id) ? 0 : 1;
+                if (ra != rb)
+                    return ra < rb;
+            }
+            return QString::localeAwareCompare(a.name, b.name) < 0;
+        });
+
+        auto *listPane = new QWidget;
+        listPane->setObjectName(QStringLiteral("WidgetListPane"));
+        const bool twoCol = settingsPageColumns() == 2;
+        auto *listLayout = column(listPane, {}, settingsGap);
+        listLayout->setAlignment(Qt::AlignTop);
+        QWidget *gridHost = nullptr;
+        QGridLayout *grid = nullptr;
+        if (twoCol) {
+            gridHost = new QWidget;
+            grid = new QGridLayout(gridHost);
+            grid->setContentsMargins(0, 0, 0, 0);
+            grid->setHorizontalSpacing(settingsGap);
+            grid->setVerticalSpacing(settingsGap);
+            grid->setColumnStretch(0, 1);
+            grid->setColumnStretch(1, 1);
+            listLayout->addWidget(gridHost);
+        }
 
         struct WidgetFilterItem {
             QPointer<QWidget> card;
             QString haystack;
-            bool active;
         };
         auto items = std::make_shared<QList<WidgetFilterItem>>();
-        int activeCount = 0;
-        int availableCount = 0;
-
-        for (const auto &entry : DesktopWidgets::catalog()) {
+        for (const auto &entry : filtered) {
             const bool active = desktopWidgets.isActive(entry.id);
             const auto layer = desktopWidgets.layer(entry.id);
             const QString layerText = layer == WidgetLayer::GameOverlay ? QStringLiteral("Game overlay")
                 : layer == WidgetLayer::Desktop ? QStringLiteral("On desktop") : QStringLiteral("Above windows");
             QString status = active ? (desktopWidgets.isLocked(entry.id)
                                        ? QStringLiteral("%1 · Locked").arg(layerText) : layerText)
-                                    : QStringLiteral("Desktop overlay");
+                                    : QStringLiteral("Desktop overlay · Available");
             if (entry.id == DesktopWidgets::peripheralBatteryId)
                 status += QStringLiteral(" · Also in Plugins");
-            auto *card = settingsGroup(active ? activeCards : availableCards, entry.name, status);
+            QVBoxLayout scratch;
+            auto *card = settingsGroup(&scratch, entry.name, status);
+            auto *cardWidget = card->parentWidget();
             addPluginDescription(card, entry.description);
             auto *actions = new QWidget;
             auto *buttons = row(actions, 8);
@@ -11416,51 +12647,74 @@ struct ControlCenter::State {
             QObject::connect(details, &QToolButton::clicked, window, [this, id = entry.id] {
                 openWidgetDetails(id);
             });
-            if (active)
-                ++activeCount;
-            else
-                ++availableCount;
-            items->append({card->parentWidget(),
-                (entry.name + u' ' + entry.description + u' ' + entry.id).toCaseFolded(), active});
+            if (grid) {
+                const int idx = int(items->size());
+                grid->addWidget(cardWidget, idx / 2, idx % 2, Qt::AlignTop);
+            } else {
+                listLayout->addWidget(cardWidget);
+            }
+            items->append({cardWidget,
+                (entry.name + u' ' + entry.description + u' ' + entry.id).toCaseFolded()});
         }
 
-        auto *activeEmpty = textLabel(QStringLiteral("No desktop widgets active yet."), 12, theme.subtle);
-        activeEmpty->setWordWrap(true);
-        activeCards->addWidget(activeEmpty);
-        auto *availableEmpty = textLabel(QStringLiteral("All widgets are active on your desktop."), 12, theme.subtle);
-        availableEmpty->setWordWrap(true);
-        availableCards->addWidget(availableEmpty);
+        auto *emptyBox = new QWidget;
+        auto *emptyLayout = column(emptyBox, QMargins(0, 8, 0, 0), 10);
+        auto *emptyLabel = textLabel({}, 12, theme.subtle);
+        emptyLabel->setWordWrap(true);
+        emptyLayout->addWidget(emptyLabel);
+        auto *emptyActionRow = row(nullptr, 8);
+        auto *showAllBtn = actionButton(QStringLiteral("Show all widgets"));
+        showAllBtn->setAccessibleName(QStringLiteral("Show all widgets"));
+        QObject::connect(showAllBtn, &QToolButton::clicked, window, [this] {
+            widgetFilter = WidgetFilter::All;
+            refreshSettingsPage();
+        });
+        emptyActionRow->addWidget(showAllBtn);
+        emptyActionRow->addStretch();
+        emptyLayout->addLayout(emptyActionRow);
+        listLayout->addWidget(emptyBox);
 
-        const auto applyFilter = [items, activeEmpty = QPointer<QLabel>(activeEmpty),
-                                  availableEmpty = QPointer<QLabel>(availableEmpty),
-                                  activeCount, availableCount,
+        const int totalInFilter = int(filtered.size());
+        const WidgetFilter activeFilter = widgetFilter;
+        const auto applyFilter = [items, grid, gridHost = QPointer<QWidget>(gridHost),
+                                  emptyBox = QPointer<QWidget>(emptyBox),
+                                  emptyLabel = QPointer<QLabel>(emptyLabel),
+                                  showAllBtn = QPointer<QToolButton>(showAllBtn),
+                                  totalInFilter, activeFilter,
                                   clear = QPointer<QToolButton>(clearSearch)](const QString &raw) {
             const auto query = raw.trimmed().toCaseFolded();
             if (clear)
                 clear->setVisible(!query.isEmpty());
-            int shownActive = 0;
-            int shownAvailable = 0;
+            int shown = 0;
             for (const auto &item : *items) {
                 if (!item.card)
                     continue;
+                if (grid)
+                    grid->removeWidget(item.card);
                 const bool match = query.isEmpty() || item.haystack.contains(query);
                 item.card->setVisible(match);
                 if (match) {
-                    if (item.active)
-                        ++shownActive;
-                    else
-                        ++shownAvailable;
+                    if (grid)
+                        grid->addWidget(item.card, shown / 2, shown % 2, Qt::AlignTop);
+                    ++shown;
                 }
             }
-            if (activeEmpty) {
-                activeEmpty->setText(query.isEmpty() ? QStringLiteral("No desktop widgets active yet.")
-                                                     : QStringLiteral("No matching active widgets."));
-                activeEmpty->setVisible(query.isEmpty() ? activeCount == 0 : shownActive == 0);
-            }
-            if (availableEmpty) {
-                availableEmpty->setText(query.isEmpty() ? QStringLiteral("All widgets are active on your desktop.")
-                                                        : QStringLiteral("No matching available widgets."));
-                availableEmpty->setVisible(query.isEmpty() ? availableCount == 0 : shownAvailable == 0);
+            if (gridHost)
+                gridHost->setVisible(shown > 0);
+            if (emptyBox && emptyLabel) {
+                if (!query.isEmpty()) {
+                    emptyLabel->setText(QStringLiteral("No matching widgets in this view."));
+                } else if (activeFilter == WidgetFilter::Active) {
+                    emptyLabel->setText(QStringLiteral("No desktop widgets active yet."));
+                } else if (activeFilter == WidgetFilter::Available) {
+                    emptyLabel->setText(QStringLiteral("All widgets are already active on your desktop."));
+                } else {
+                    emptyLabel->setText(QStringLiteral("No desktop widgets found."));
+                }
+                const bool isEmpty = query.isEmpty() ? totalInFilter == 0 : shown == 0;
+                emptyBox->setVisible(isEmpty);
+                if (showAllBtn)
+                    showAllBtn->setVisible(isEmpty && activeFilter != WidgetFilter::All);
             }
         };
         applyFilter(widgetSearchQuery);
@@ -11479,7 +12733,7 @@ struct ControlCenter::State {
                 }
             });
         }
-        layout->addWidget(groups);
+        layout->addWidget(listPane);
     }
 
     void buildWidgetDetails(QVBoxLayout *layout)
@@ -12325,18 +13579,17 @@ struct ControlCenter::State {
 
     int settingsPageColumns() const
     {
-        if (onboarding == Onboarding::Preview)
+        if (onboarding == Onboarding::Preview || settingsPage == SettingsPage::Overview)
             return 1;
-        if (settingsPage == SettingsPage::Plugins || settingsPage == SettingsPage::Widgets ||
-            settingsPage == SettingsPage::WidgetDetails ||
+        if (settingsPage == SettingsPage::Plugins || settingsPage == SettingsPage::Widgets)
+            return settingsViewportWidth(1) >= 780 ? 2 : 1;
+        if (settingsPage == SettingsPage::WidgetDetails ||
             (settingsPage == SettingsPage::PluginDetails && hasPluginSideContent()))
             return qMin(2, availableSettingsColumns());
         if (settingsPage == SettingsPage::PluginDetails || settingsPage == SettingsPage::VideoBookmarks ||
             settingsPage == SettingsPage::Updates || settingsPage == SettingsPage::Devices)
             return 1;
-        if (settingsPage != SettingsPage::Overview)
-            return qMin(2, settingsColumns());
-        return settingsColumns();
+        return qMin(2, settingsColumns());
     }
 
     void addOnboardingGuide(QVBoxLayout *cards)
@@ -12367,6 +13620,15 @@ struct ControlCenter::State {
                               "Find more in All settings → Plugins."));
     }
 
+    QString settingsFooterStatusText(bool receipt = false) const
+    {
+        if (receipt)
+            return QStringLiteral("✓ Transfer completed");
+        if (!updateStatus.isEmpty())
+            return updateStatus;
+        return QStringLiteral("✓ Changes apply instantly");
+    }
+
     void buildSettings()
     {
         settingsUpdate = {};
@@ -12375,6 +13637,9 @@ struct ControlCenter::State {
         pluginProgressBar.clear();
         pluginStatusLabel.clear();
         displayDescriptions.clear();
+        panelLayoutHeader.clear();
+        quickActionsHeader.clear();
+        shortcutModeHint.clear();
         if (!preferences)
             preferences = scroller(true);
         if (auto *prior = preferences->takeWidget()) {
@@ -12383,7 +13648,7 @@ struct ControlCenter::State {
         }
         auto *content = new QWidget;
         const int sideMargin = settingsPageSideMargin();
-        auto *layout = column(content, QMargins(sideMargin, 22, sideMargin, 16), settingsGap);
+        auto *layout = column(content, QMargins(sideMargin, 26, sideMargin, 20), settingsGap);
         QVBoxLayout cards;
         const bool preview = onboarding == Onboarding::Preview;
         if (preview) {
@@ -12422,10 +13687,11 @@ struct ControlCenter::State {
         buildSettingsSidebar();
         refreshUpdateCards();
         if (!settingsFooter) {
-            settingsFooter = new SettingsFooterPanel(theme, window);
-            settingsFooter->setFixedHeight(56);
-            auto *bottom = row(settingsFooter);
-            bottom->setContentsMargins(settingsPageSideMargin(), 11, settingsPageSideMargin(), 13);
+            auto *footerPanel = new SettingsFooterPanel(theme, isSettingsFullScreenActive(), window);
+            settingsFooter = footerPanel;
+            settingsFooter->setFixedHeight(54);
+            auto *bottom = row(settingsFooter, 14);
+            bottom->setContentsMargins(20, 10, 20, 10);
             if (preview) {
                 auto *all = actionButton(QStringLiteral("All settings"));
                 bottom->addWidget(all);
@@ -12438,16 +13704,24 @@ struct ControlCenter::State {
                     showLiveView(View::Settings, previousShell, 0.0);
                 });
             } else {
-                settingsStatus = textLabel({}, 10, theme.subtle);
-                fitText(settingsStatus, updateStatus.isEmpty() ? QStringLiteral("Changes apply instantly") : updateStatus, 310);
+                settingsFullScreenButton = new FooterLinkButton(theme,
+                    settingsFullScreen() ? QStringLiteral("Windowed") : QStringLiteral("Full screen"),
+                    asset(theme, QStringLiteral("DeviceDesktop")),
+                    QStringLiteral("Toggle settings full screen"));
+                QObject::connect(settingsFullScreenButton, &QAbstractButton::clicked, window, [this] {
+                    setSettingsFullScreen(!settingsFullScreen());
+                });
+                bottom->addWidget(settingsFullScreenButton);
+                settingsStatus = textLabel({}, 11, theme.subtle);
+                fitText(settingsStatus, settingsFooterStatusText(false), 320);
                 bottom->addWidget(settingsStatus);
                 settingsReceipt = transferReceiptButton();
                 bottom->addWidget(settingsReceipt);
             }
             bottom->addStretch();
-            auto *done = new MotionButton(theme, QStringLiteral("Done"), QSize(74, 30), {},
-                                          theme.inverse, theme.inverseInk, 15);
-            done->setCaption(QStringLiteral("Done"));
+            auto *done = new MotionButton(theme, QStringLiteral("Done"), QSize(72, 32), {},
+                                          theme.inverse, theme.inverseInk, 8);
+            done->setCaption(QStringLiteral("Done"), 12);
             bottom->addWidget(done);
             QObject::connect(done, &QAbstractButton::clicked, window, [this, preview] {
                 if (!preview && settingsPage != SettingsPage::Overview)
@@ -12456,9 +13730,14 @@ struct ControlCenter::State {
                     changeView(preview ? View::Compact : View::Panel);
             });
             settingsFooter->hide();
-        } else if (auto *bottom = settingsFooter->layout()) {
-            bottom->setContentsMargins(settingsPageSideMargin(), 11, settingsPageSideMargin(), 13);
+        } else {
+            static_cast<SettingsFooterPanel *>(settingsFooter)->setFullScreen(isSettingsFullScreenActive());
+            if (settingsFullScreenButton) {
+                settingsFullScreenButton->setLabel(settingsFullScreen()
+                    ? QStringLiteral("Windowed") : QStringLiteral("Full screen"));
+            }
         }
+        ensureSettingsResizeHandles();
     }
 
     QString displayDescription(int index) const
@@ -12910,8 +14189,7 @@ struct ControlCenter::State {
                 ? QStringLiteral("A little more in control.") : transientStatus, 310);
         }
         if (settingsStatus)
-            fitText(settingsStatus, receipt ? receiptTitle : updateStatus.isEmpty()
-                    ? QStringLiteral("Changes apply instantly") : updateStatus, 310);
+            fitText(settingsStatus, settingsFooterStatusText(receipt), 320);
         if (panelReceipt)
             panelReceipt->setVisible(receipt);
         if (settingsReceipt)
@@ -13372,9 +14650,15 @@ struct ControlCenter::State {
         settingsUpdate = {};
         updatePreferences = nullptr;
         settingsFooter = nullptr;
+        settingsFullScreenButton = nullptr;
         settingsStatus = nullptr;
         settingsReceipt = nullptr;
+        panelLayoutHeader.clear();
+        quickActionsHeader.clear();
+        shortcutModeHint.clear();
         displayDescriptions.clear();
+        resizingSettings = false;
+        updateSettingsResizeHandles();
     }
 
     void discardPanel()
@@ -13445,10 +14729,10 @@ struct ControlCenter::State {
             return qMax(0, window->height() - bannerHeight);
         const int maxHeight = qMax(0, window->height() - padding * 2 - bannerHeight);
         if (target == View::Settings && hasSettingsSidebar()) {
-            constexpr int uniformSettingsHeight = 700;
-            const int sidebarHeight = settingsSidebar
-                ? settingsSidebar->layout()->totalSizeHint().height() : 0;
-            return qMin(qMax(uniformSettingsHeight, sidebarHeight), maxHeight);
+            const int footerH = settingsFooter ? settingsFooter->height() : 0;
+            const int sidebarHeight = (settingsSidebar
+                ? settingsSidebar->layout()->totalSizeHint().height() : 0) + footerH;
+            return qMin(qMax(settingsWindowSize().height(), qMin(sidebarHeight, maxHeight)), maxHeight);
         }
         const int footerHeight = target == View::Settings ? settingsFooter->height() : 0;
         const auto *layout = page->widget()->layout();
@@ -13470,9 +14754,9 @@ struct ControlCenter::State {
         case View::Share: return shareWidth;
         case View::Convert: return shareWidth;
         case View::Settings:
-            return isSettingsFullScreenActive()
-                ? window->width()
-                : settingsWidth(hasSettingsSidebar() ? uniformSettingsColumns() : settingsVisualColumns);
+            return hasSettingsSidebar()
+                ? settingsWindowSize().width()
+                : settingsWidth(settingsVisualColumns);
         case View::Panel: return panelWidthForColumns(qMax(1, packedPanelColumns));
         }
         return panelWidth;
@@ -13490,7 +14774,12 @@ struct ControlCenter::State {
         if (panel)
             panel->setGeometry(panelArea);
         int settingsScroll = -1;
-        if (view == View::Settings && preferences && settingsVisualColumns != settingsPageColumns()) {
+        const bool pluginToolbarNeedsRebuild = view == View::Settings && settingsPage == SettingsPage::Plugins &&
+            pluginToolbarCompact != ((settingsViewportWidth(1) - 2 * settingsPageSideMargin()) < 500);
+        const bool widgetToolbarNeedsRebuild = view == View::Settings && settingsPage == SettingsPage::Widgets &&
+            widgetToolbarCompact != ((settingsViewportWidth(1) - 2 * settingsPageSideMargin()) < 460);
+        if (view == View::Settings && preferences &&
+            (settingsVisualColumns != settingsPageColumns() || pluginToolbarNeedsRebuild || widgetToolbarNeedsRebuild)) {
             settingsScroll = preferences->verticalScrollBar()->value();
             buildSettings();
         }
@@ -13501,12 +14790,21 @@ struct ControlCenter::State {
             const int width = viewWidth(View::Settings);
             const int left = fullScreenSettings ? 0 : (window->width() - width) / 2;
             const int sidebarW = settingsSidebar && hasSettingsSidebar() ? settingsSidebarWidth : 0;
+            const int footerH = settingsFooter->height();
+            const int settingsHeight = qMax(0, settingsTotal - footerH);
             if (settingsSidebar && sidebarW > 0)
-                settingsSidebar->setGeometry(left, settingsTop, sidebarW, settingsTotal);
+                settingsSidebar->setGeometry(left, settingsTop, sidebarW, settingsHeight);
             const int contentW = qMax(0, width - sidebarW);
-            const int settingsHeight = qMax(0, settingsTotal - settingsFooter->height());
             preferences->setGeometry(left + sidebarW, settingsTop, contentW, settingsHeight);
-            settingsFooter->setGeometry(left + sidebarW, settingsHeight + settingsTop, contentW, settingsFooter->height());
+            if (auto *pageWidget = preferences->widget()) {
+                if (auto *pageLayout = pageWidget->layout()) {
+                    const int sideMargin = settingsPageSideMargin();
+                    const auto currentMargins = pageLayout->contentsMargins();
+                    if (currentMargins.left() != sideMargin || currentMargins.right() != sideMargin)
+                        pageLayout->setContentsMargins(sideMargin, currentMargins.top(), sideMargin, currentMargins.bottom());
+                }
+            }
+            settingsFooter->setGeometry(left, settingsTop + settingsHeight, width, footerH);
             if (settingsScroll >= 0)
                 preferences->verticalScrollBar()->setValue(settingsScroll);
         }
@@ -13522,6 +14820,7 @@ struct ControlCenter::State {
             ? QRect(0, 0, width, height)
             : QRect((window->width() - width) / 2, padding, width, height);
         primaryPill.incomingCard->setGeometry(shell.x(), fullScreenSettings ? 0 : padding, width, incomingPill.height());
+        updateSettingsResizeHandles();
     }
 
     void activatePillDisplay(QScreen *screen)
@@ -13604,12 +14903,24 @@ struct ControlCenter::State {
             resizingBackingWindow = false;
             return;
         }
+        if (expanded && resizingSettings && view == View::Settings && hasSettingsSidebar()) {
+            const int dragH = qMin(available.height(), qMax(160, available.height() - 12));
+            const QRect bounds(available.left(), available.top() + 12 - padding, available.width(), dragH);
+            if (window->geometry() == bounds)
+                return;
+            resizingBackingWindow = window->width() != bounds.width();
+            window->setGeometry(bounds);
+            resizingBackingWindow = false;
+            return;
+        }
         // Keep the native left edge fixed throughout a reveal. Only the tall part of
         // the backing surface is allocated on demand.
-        const int settingsCapacity = qMax(settingsColumns(), qMin(2, availableSettingsColumns()));
-        const int contentWidth = std::max({480, settingsWidth(settingsCapacity),
+        const int settingsW = hasSettingsSidebar() ? settingsWindowSize().width() : settingsWidth(settingsVisualColumns);
+        const int contentWidth = std::max({480, settingsW,
                                           panelWidthForColumns(availablePanelColumns())});
-        const int height = expanded ? qMin(1100, qMax(160, available.height() - 12)) : 200 + 2 * padding;
+        const int desiredHeight = view == View::Settings && hasSettingsSidebar()
+            ? qMax(1100, settingsWindowSize().height() + 2 * padding) : 1100;
+        const int height = expanded ? qMin(desiredHeight, qMax(160, available.height() - 12)) : 200 + 2 * padding;
         const auto size = QSize(contentWidth + 2 * padding, height).boundedTo(available.size());
         const QRect bounds(available.left() + (available.width() - size.width()) / 2,
                            available.top() + 12 - padding, size.width(), size.height());
@@ -13677,6 +14988,7 @@ struct ControlCenter::State {
             sharePanel->setVisible(target == View::Share);
         if (convertPanel)
             convertPanel->setVisible(target == View::Convert);
+        updateSettingsResizeHandles();
     }
 
     QRectF paintedShell() const
@@ -13804,7 +15116,9 @@ struct ControlCenter::State {
     void clipRevealedContent()
     {
         const auto box = paintedShell();
-        const auto radius = isSettingsFullScreenActive() ? 0.0 : qMin(shellRadius, box.height() / 2.0);
+        const bool settingsBox = revealContent == View::Settings && hasSettingsSidebar();
+        const auto radius = isSettingsFullScreenActive() ? 0.0
+            : qMin(settingsBox ? settingsShellRadius : shellRadius, box.height() / 2.0);
         QPainterPath outline;
         outline.addRoundedRect(box, radius, radius);
         const QRegion visibleShell(outline.toFillPolygon().toPolygon());
@@ -14207,7 +15521,7 @@ void ControlCenter::changeEvent(QEvent *event)
         state->activatedInCurrentView = true;
         return;
     }
-    if (!state->dismissOnOutsideClick())
+    if (!state->dismissOnOutsideClick() || state->resizingSettings)
         return;
     if (state->openedViaShortcut && (!state->activatedInCurrentView ||
         (state->viewOpenedAt.isValid() && state->viewOpenedAt.elapsed() < 450)))
@@ -14760,8 +16074,9 @@ void ControlCenter::paintEvent(QPaintEvent *event)
     }
     const auto highlight = state->view == View::Compact || state->dragOver ? state->dropHighlight.currentValue().toReal() : 0;
     const auto box = state->paintedShell();
+    const qreal boxRadius = (settingsShell && state->hasSettingsSidebar()) ? settingsShellRadius : shellRadius;
     paintIsland(p, event->rect(), box, state->theme, highlight,
-                state->shellElevation.currentValue().toReal(), !settingsShell);
+                state->shellElevation.currentValue().toReal(), !settingsShell, nullptr, 1, boxRadius);
     if (state->notificationClosing && !state->closingNotification.isNull()) {
         QPainterPath clip;
         const auto radius = qMin(shellRadius, box.height() / 2);
@@ -14819,7 +16134,7 @@ void ControlCenter::leaveEvent(QEvent *event)
     QWidget::leaveEvent(event);
     state->updateIdlePill();
     state->openDelay.stop();
-    if (state->dismissOnLeave()) {
+    if (state->dismissOnLeave() && !state->resizingSettings) {
         if (state->openedViaShortcut && state->viewOpenedAt.isValid() && state->viewOpenedAt.elapsed() < 5000)
             state->closeDelay.start(qMax<int>(430, 5000 - int(state->viewOpenedAt.elapsed())));
         else
@@ -14852,6 +16167,8 @@ void ControlCenter::dragMoveEvent(QDragMoveEvent *event)
                                    state->fileDropMode(), acceptable, event->position().x() >= shell.center().x());
     state->openDelay.stop();
     state->closeDelay.stop();
+    state->resizingSettings = false;
+    state->updateSettingsResizeHandles();
     animateTo(state->dropHighlight, acceptable ? 1.0 : 0.0, 130);
     if (acceptable) {
         event->setDropAction(Qt::CopyAction);
@@ -14969,6 +16286,8 @@ void ControlCenter::hideEvent(QHideEvent *event)
     if (state->view == View::Share || state->view == View::Convert)
         state->changeView(View::Compact);
     state->closeDelay.stop();
+    state->resizingSettings = false;
+    state->updateSettingsResizeHandles();
     state->receiveRefresh.stop();
     state->openDelay.stop();
     state->syncAudioMeter();

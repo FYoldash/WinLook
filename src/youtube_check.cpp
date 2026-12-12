@@ -460,10 +460,20 @@ int main(int argc, char **argv)
         // Switch to Leave window mode and verify leaving closes WinLook after closeDelay.
         panel.toggle();
         wait(460);
-        button(QStringLiteral("All settings"))->click();
+        if (!panel.isExpanded()) {
+            panel.toggle();
+            wait(460);
+        }
+        auto *reopenSettings = button(QStringLiteral("All settings"));
+        check(reopenSettings, "reopen All settings for Leave window test");
+        reopenSettings->click();
         wait(440);
-        button(QStringLiteral("Close control center"))->click();
-        button(QStringLiteral("Leave window"))->click();
+        auto *closeModeBtn2 = button(QStringLiteral("Close control center"));
+        check(closeModeBtn2, "find Close control center selector");
+        closeModeBtn2->click();
+        auto *leaveModeChoice = button(QStringLiteral("Leave window"));
+        check(leaveModeChoice, "find Leave window option");
+        leaveModeChoice->click();
         check(settings.value(QStringLiteral("Island/PanelCloseMode")).toInt() == 2,
               "persist Leave window mode");
         {
@@ -480,15 +490,83 @@ int main(int argc, char **argv)
         button(QStringLiteral("All settings"))->click();
         wait(440);
 
-        // 2. Test Settings sidebar + uniform size across tabs + Full screen / Windowed mode + Plugins search.
+        // 2. Test Settings sidebar + square layout + corner resizing + 3-card General + accordions + full-width footer.
         auto *sidebar = panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar"));
         check(sidebar && sidebar->isVisible(), "Settings renders a clean left navigation sidebar");
         const QSize uniformSettingsSize = panel.paintedShellForTest().toAlignedRect().size();
+        if (panel.screen()->availableGeometry().height() >= 700) {
+            check(uniformSettingsSize.width() == uniformSettingsSize.height(),
+                  "Settings defaults to a clean 1:1 square layout instead of a wide rectangle");
+        }
+        const auto findHandle = [&](const QString &name) -> QWidget * {
+            for (auto *w : panel.findChildren<QWidget *>(QStringLiteral("SettingsResizeHandle")))
+                if (w->accessibleName() == name)
+                    return w;
+            return nullptr;
+        };
+        auto *brHandle = findHandle(QStringLiteral("Resize bottom-right corner"));
+        check(brHandle && brHandle->isVisible() &&
+              findHandle(QStringLiteral("Resize top-left corner")) &&
+              findHandle(QStringLiteral("Resize top-right corner")) &&
+              findHandle(QStringLiteral("Resize bottom-left corner")),
+              "windowed Settings exposes draggable corner resize handles");
+        if (panel.screen()->availableGeometry().width() >= 760 &&
+            panel.screen()->availableGeometry().height() >= 560) {
+            const QPointF startLocal = QPointF(brHandle->rect().center());
+            const QPointF startGlobal = brHandle->mapToGlobal(startLocal.toPoint());
+            QMouseEvent press(QEvent::MouseButtonPress, startLocal, startGlobal,
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(brHandle, &press);
+            const QPointF dragGlobal = startGlobal + QPointF(-40.0, -40.0);
+            QMouseEvent move(QEvent::MouseMove, brHandle->mapFromGlobal(dragGlobal.toPoint()), dragGlobal,
+                             Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(brHandle, &move);
+            QMouseEvent release(QEvent::MouseButtonRelease, brHandle->mapFromGlobal(dragGlobal.toPoint()), dragGlobal,
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(brHandle, &release);
+            wait(120);
+            const QSize resized = panel.paintedShellForTest().toAlignedRect().size();
+            check(resized.width() < uniformSettingsSize.width() && resized.height() < uniformSettingsSize.height() &&
+                  settings.value(QStringLiteral("Island/SettingsWidth")).toInt() == resized.width() &&
+                  settings.value(QStringLiteral("Island/SettingsHeight")).toInt() == resized.height(),
+                  "dragging a window corner smoothly resizes Settings and persists custom dimensions");
+            QMouseEvent dbl(QEvent::MouseButtonDblClick, QPointF(brHandle->rect().center()),
+                            brHandle->mapToGlobal(brHandle->rect().center()),
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(brHandle, &dbl);
+            wait(120);
+            check(panel.paintedShellForTest().toAlignedRect().size() == uniformSettingsSize &&
+                  settings.value(QStringLiteral("Island/SettingsWidth")).toInt() == 0,
+                  "double-clicking a corner handle resets Settings back to the default square");
+        }
+        auto *panelLayoutAcc = button(QStringLiteral("Panel layout"));
+        auto *quickActionsAcc = button(QStringLiteral("Quick actions"));
+        auto *advancedAcc = button(QStringLiteral("Advanced settings"));
+        check(panelLayoutAcc && quickActionsAcc && advancedAcc &&
+              !panelLayoutAcc->isChecked() && !quickActionsAcc->isChecked() && !advancedAcc->isChecked(),
+              "General page shows collapsible Panel layout, Quick actions, and Advanced settings accordions");
+        check(!button(QStringLiteral("Settings window mode")),
+              "Advanced settings starts collapsed to keep General clean and minimal");
+        panelLayoutAcc->click();
+        wait(120);
+        check(button(QStringLiteral("Settings columns")), "expanding Panel layout exposes column and section controls");
+        button(QStringLiteral("Panel layout"))->click();
+        wait(120);
+        button(QStringLiteral("Quick actions"))->click();
+        wait(120);
+        check(panel.findChild<QWidget *>() && button(QStringLiteral("Quick actions"))->isChecked(),
+              "Quick actions accordion expands cleanly");
+        button(QStringLiteral("Quick actions"))->click();
+        wait(120);
+        button(QStringLiteral("Advanced settings"))->click();
+        wait(120);
         auto *windowModeBtn = button(QStringLiteral("Settings window mode"));
         check(windowModeBtn && windowModeBtn->text() == QStringLiteral("Windowed"),
-              "Settings window defaults to Windowed mode");
+              "Settings window defaults to Windowed mode inside Advanced settings");
+        button(QStringLiteral("Advanced settings"))->click();
+        wait(120);
         auto *toggleFs = button(QStringLiteral("Toggle settings full screen"));
-        check(toggleFs, "sidebar offers one-click Full screen / Windowed toggle");
+        check(toggleFs, "full-width footer offers one-click Full screen / Windowed toggle");
         toggleFs->click();
         wait(200);
         check(settings.value(QStringLiteral("Island/SettingsFullScreen")).toBool() &&
@@ -528,8 +606,67 @@ int main(int argc, char **argv)
         check(panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar")) &&
               panel.findChild<QWidget *>(QStringLiteral("SettingsSidebar"))->isVisible(),
               "sidebar remains visible on Plugins page");
-        check(button(QStringLiteral("View Peripheral Battery")),
-              "Peripheral Battery remains in Plugins");
+        check(button(QStringLiteral("View Peripheral Battery")) &&
+              !button(QStringLiteral("View Agent Status")) &&
+              !panel.findChild<QWidget *>(QStringLiteral("InstalledPlugins")) &&
+              !panel.findChild<QWidget *>(QStringLiteral("AvailablePlugins")),
+              "Plugins defaults to Installed plugins in a single unified list without Installed/Available split sections");
+        {
+            const int shellRight = panel.paintedShellForTest().toAlignedRect().right();
+            for (const QString &name : {QStringLiteral("Install more plugins"),
+                                        QStringLiteral("Filter plugins by status"),
+                                        QStringLiteral("Sort plugins"),
+                                        QStringLiteral("Search plugins"),
+                                        QStringLiteral("Disable unused plugins"),
+                                        QStringLiteral("Refresh")}) {
+                auto *btn = button(name);
+                check(btn && btn->mapToGlobal(btn->rect().bottomRight()).x() <= shellRight,
+                      qPrintable(QStringLiteral("Plugins control stays inside window bounds: %1").arg(name)));
+            }
+        }
+        // Switch to Available via "Install more plugins" and back via "Show installed plugins".
+        button(QStringLiteral("Install more plugins"))->click();
+        wait(150);
+        check(button(QStringLiteral("View Agent Status")) && !button(QStringLiteral("View Peripheral Battery")) &&
+              button(QStringLiteral("Show installed plugins")),
+              "Install more plugins switches to Available plugins");
+        button(QStringLiteral("Show installed plugins"))->click();
+        wait(150);
+        check(button(QStringLiteral("View Peripheral Battery")) && !button(QStringLiteral("View Agent Status")),
+              "Show installed returns to Installed plugins");
+        // Verify Sort button reorders cards (Name A-Z -> Name Z-A -> Name A-Z).
+        auto *sortBtn = button(QStringLiteral("Sort plugins"));
+        check(sortBtn && sortBtn->text().contains(QStringLiteral("Name A")), "default sort is Name A-Z");
+        const auto firstPluginY = [&](const QString &viewBtnName) {
+            auto *b = button(viewBtnName);
+            return b ? b->mapTo(&panel, QPoint(0, 0)).y() : -1;
+        };
+        check(firstPluginY(QStringLiteral("View Peripheral Battery")) <
+              firstPluginY(QStringLiteral("View YouTube Downloader")),
+              "Name A-Z orders Peripheral Battery before YouTube Downloader");
+        sortBtn->click();
+        auto *sortZA = button(QStringLiteral("Name Z–A"));
+        check(sortZA, "Sort popup offers Name Z-A");
+        sortZA->click();
+        wait(120);
+        check(firstPluginY(QStringLiteral("View YouTube Downloader")) <
+              firstPluginY(QStringLiteral("View Peripheral Battery")),
+              "Name Z-A reverses plugin order");
+        button(QStringLiteral("Sort plugins"))->click();
+        button(QStringLiteral("Name A–Z"))->click();
+        wait(120);
+        // Verify Filter dropdown can show All plugins, then switch back to Installed.
+        button(QStringLiteral("Filter plugins by status"))->click();
+        auto *filterAll = button(QStringLiteral("All"));
+        check(filterAll, "Filter popup offers All");
+        filterAll->click();
+        wait(120);
+        check(button(QStringLiteral("View Peripheral Battery")) && button(QStringLiteral("View Agent Status")),
+              "Filter: All displays both installed and available plugins");
+        button(QStringLiteral("Filter plugins by status"))->click();
+        button(QStringLiteral("Installed"))->click();
+        wait(120);
+
         auto *searchPlugins = button(QStringLiteral("Search plugins"));
         check(searchPlugins, "Plugins page has a Search button");
         searchPlugins->click();
@@ -538,7 +675,7 @@ int main(int argc, char **argv)
         check(searchField && searchField->isVisible(), "clicking Search reveals the Plugins search bar");
         searchField->setText(QStringLiteral("Peripheral"));
         app.processEvents();
-        check(button(QStringLiteral("View Peripheral Battery")) && !button(QStringLiteral("View Desktop Lyrics")),
+        check(button(QStringLiteral("View Peripheral Battery")) && !button(QStringLiteral("View YouTube Downloader")),
               "typing in Plugins search filters cards live");
         searchField->setText(QStringLiteral("zzzz-no-match"));
         app.processEvents();
@@ -547,19 +684,22 @@ int main(int argc, char **argv)
         check(panel.paintedShellForTest().toAlignedRect().size() == uniformSettingsSize,
               "unmatched Plugins search keeps the Settings window size unchanged");
         {
-            const int shellTop = panel.paintedShellForTest().toAlignedRect().top();
-            const int searchTop = searchField->mapTo(&panel, QPoint(0, 0)).y();
-            auto *installedPane = panel.findChild<QWidget *>(QStringLiteral("InstalledPlugins"));
-            check(installedPane && (searchTop - shellTop) <= 110 &&
-                  (installedPane->mapTo(&panel, QPoint(0, 0)).y() - (searchTop + searchField->height())) <= 30,
+            auto *toolbar = panel.findChild<QWidget *>(QStringLiteral("PluginToolbar"));
+            auto *listPane = panel.findChild<QWidget *>(QStringLiteral("PluginListPane"));
+            check(toolbar && listPane, "find Plugins toolbar and unified list pane");
+            const int toolbarBottom = toolbar->mapToGlobal(toolbar->rect().bottomLeft()).y();
+            const int searchTop = searchField->mapToGlobal(QPoint(0, 0)).y();
+            const int searchBottom = searchField->mapToGlobal(searchField->rect().bottomLeft()).y();
+            const int listTop = listPane->mapToGlobal(QPoint(0, 0)).y();
+            check((searchTop - toolbarBottom) <= 24 && (listTop - searchBottom) <= 30,
                   "unmatched Plugins search keeps search field and empty state anchored near the top");
         }
         auto *clearPluginSearch = button(QStringLiteral("Clear plugin search"));
         check(clearPluginSearch, "show Clear button when search query is non-empty");
         clearPluginSearch->click();
         app.processEvents();
-        check(button(QStringLiteral("View Peripheral Battery")) && button(QStringLiteral("View Desktop Lyrics")),
-              "clearing search restores all plugins");
+        check(button(QStringLiteral("View Peripheral Battery")) && button(QStringLiteral("View YouTube Downloader")),
+              "clearing search restores installed plugins");
         check(button(QStringLiteral("Disable YouTube Downloader")) && button(QStringLiteral("Disable unused plugins")),
               "Plugins page provides direct per-plugin Disable button and Disable unused action to save RAM");
         button(QStringLiteral("Disable unused plugins"))->click();
@@ -580,8 +720,35 @@ int main(int argc, char **argv)
               "Widgets page keeps the same Settings window size");
         check(button(QStringLiteral("Add System Monitor")) &&
               button(QStringLiteral("Add Peripheral Battery")) &&
-              button(QStringLiteral("Add Clock")),
-              "Widgets section lists System Monitor, Peripheral Battery, and Clock");
+              button(QStringLiteral("Add Clock")) &&
+              !panel.findChild<QWidget *>(QStringLiteral("ActiveWidgets")) &&
+              !panel.findChild<QWidget *>(QStringLiteral("AvailableWidgets")),
+              "Widgets renders a unified list of System Monitor, Peripheral Battery, and Clock without split sections");
+        {
+            const int shellRight = panel.paintedShellForTest().toAlignedRect().right();
+            for (const QString &name : {QStringLiteral("Filter widgets by status"),
+                                        QStringLiteral("Sort widgets"),
+                                        QStringLiteral("Search widgets")}) {
+                auto *btn = button(name);
+                check(btn && btn->mapToGlobal(btn->rect().bottomRight()).x() <= shellRight,
+                      qPrintable(QStringLiteral("Widgets control stays inside window bounds: %1").arg(name)));
+            }
+        }
+        // Verify Widgets Sort reorders cards (Name A-Z -> Name Z-A -> Name A-Z).
+        const auto widgetBtnY = [&](const QString &name) {
+            auto *b = button(name);
+            return b ? b->mapTo(&panel, QPoint(0, 0)).y() : -1;
+        };
+        check(widgetBtnY(QStringLiteral("Add Clock")) < widgetBtnY(QStringLiteral("Add System Monitor")),
+              "Widgets Name A-Z orders Clock before System Monitor");
+        button(QStringLiteral("Sort widgets"))->click();
+        button(QStringLiteral("Name Z–A"))->click();
+        wait(120);
+        check(widgetBtnY(QStringLiteral("Add System Monitor")) < widgetBtnY(QStringLiteral("Add Clock")),
+              "Widgets Name Z-A reverses card order");
+        button(QStringLiteral("Sort widgets"))->click();
+        button(QStringLiteral("Name A–Z"))->click();
+        wait(120);
 
         // Test Widgets search button too.
         button(QStringLiteral("Search widgets"))->click();
@@ -596,23 +763,38 @@ int main(int argc, char **argv)
         app.processEvents();
         wait(80);
         {
-            const int shellTop = panel.paintedShellForTest().toAlignedRect().top();
-            const int searchTop = widgetSearch->mapTo(&panel, QPoint(0, 0)).y();
-            auto *activePane = panel.findChild<QWidget *>(QStringLiteral("ActiveWidgets"));
-            check(activePane && (searchTop - shellTop) <= 110 &&
-                  (activePane->mapTo(&panel, QPoint(0, 0)).y() - (searchTop + widgetSearch->height())) <= 30,
+            auto *toolbar = panel.findChild<QWidget *>(QStringLiteral("WidgetToolbar"));
+            auto *listPane = panel.findChild<QWidget *>(QStringLiteral("WidgetListPane"));
+            check(toolbar && listPane, "find Widgets toolbar and unified list pane");
+            const int toolbarBottom = toolbar->mapToGlobal(toolbar->rect().bottomLeft()).y();
+            const int searchTop = widgetSearch->mapToGlobal(QPoint(0, 0)).y();
+            const int searchBottom = widgetSearch->mapToGlobal(widgetSearch->rect().bottomLeft()).y();
+            const int listTop = listPane->mapToGlobal(QPoint(0, 0)).y();
+            check((searchTop - toolbarBottom) <= 24 && (listTop - searchBottom) <= 30,
                   "unmatched Widgets search keeps search field and empty state anchored near the top");
         }
         button(QStringLiteral("Clear widget search"))->click();
         app.processEvents();
 
-        // Add all three widgets to the desktop and verify they render cleanly.
+        // Add System Monitor first and verify Filter: Active + Add more widgets -> Available works!
         button(QStringLiteral("Add System Monitor"))->click();
         wait(200);
+        button(QStringLiteral("Show active widgets"))->click();
+        wait(120);
+        check(button(QStringLiteral("Remove System Monitor")) && !button(QStringLiteral("Add Clock")) &&
+              button(QStringLiteral("Add more widgets")),
+              "Filter: Active shows active desktop widgets and offers Add more widgets");
+        button(QStringLiteral("Add more widgets"))->click();
+        wait(120);
+        check(button(QStringLiteral("Add Peripheral Battery")) && button(QStringLiteral("Add Clock")) &&
+              !button(QStringLiteral("Remove System Monitor")),
+              "Add more widgets switches to Available widgets");
         button(QStringLiteral("Add Peripheral Battery"))->click();
         wait(200);
         button(QStringLiteral("Add Clock"))->click();
         wait(200);
+        button(QStringLiteral("Show active widgets"))->click();
+        wait(120);
 
         auto *sysOverlay = panel.desktopWidgetForTest(DesktopWidgets::systemMonitorId);
         auto *batOverlay = panel.desktopWidgetForTest(DesktopWidgets::peripheralBatteryId);
@@ -1295,6 +1477,10 @@ int main(int argc, char **argv)
             check(allSettings, "open Panel layout settings");
             allSettings->click();
             wait(440);
+            if (auto *panelAcc = button(panel, QStringLiteral("Panel layout")); panelAcc && !panelAcc->isChecked()) {
+                panelAcc->click();
+                wait(120);
+            }
             auto *layoutToggle = button(panel, QStringLiteral("Network Meter"));
             check(layoutToggle && layoutToggle->isChecked(), "Network Meter is listed in Panel layout");
             layoutToggle->click();
@@ -1562,12 +1748,16 @@ int main(int argc, char **argv)
             wait(550);
         };
         click(QStringLiteral("All settings"));
+        if (auto *quickAcc = action(QStringLiteral("Quick actions")); quickAcc && !quickAcc->isChecked())
+            click(QStringLiteral("Quick actions"));
         click(QStringLiteral("Bookmark"));
         check(!settings.value(QStringLiteral("Island/QuickVisible/4")).toBool(), "hide the Bookmark tile from Quick Actions settings");
         click(QStringLiteral("Done"));
         for (auto *button : panel.findChildren<QAbstractButton *>())
             check(!button->isVisible() || button->accessibleName() != QStringLiteral("Bookmark"), "hide the tile in the normal grid");
         click(QStringLiteral("All settings"));
+        if (auto *quickAcc = action(QStringLiteral("Quick actions")); quickAcc && !quickAcc->isChecked())
+            click(QStringLiteral("Quick actions"));
         click(QStringLiteral("Bookmark"));
         for (auto *button : panel.findChildren<QAbstractButton *>()) {
             if (!button->isVisible() || button->accessibleName() != QStringLiteral("Bookmark"))
@@ -1966,6 +2156,14 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "Unexpected top-level show: %s\n", qPrintable(window));
         check(windowCheck.unexpected.isEmpty(), "opening the pill and settings never shows an orphan window");
         buttons = panel.findChildren<QAbstractButton *>();
+        const auto advancedToggle = std::find_if(buttons.cbegin(), buttons.cend(), [](auto *button) {
+            return button->isVisible() && button->accessibleName() == QStringLiteral("Advanced settings");
+        });
+        if (advancedToggle != buttons.cend() && !(*advancedToggle)->isChecked()) {
+            (*advancedToggle)->click();
+            wait(120);
+            buttons = panel.findChildren<QAbstractButton *>();
+        }
         const auto directShortcut = std::find_if(buttons.cbegin(), buttons.cend(), [](auto *button) {
             return button->isVisible() && button->accessibleName() == QStringLiteral("Open Control center directly");
         });
@@ -2632,8 +2830,12 @@ int main(int argc, char **argv)
         check(allSettings, "open the settings from Control center");
         allSettings->click();
         wait(500);
-        check(button(QStringLiteral("Settings columns")) && button(QStringLiteral("Pill shortcut")) &&
+        auto *panelLayout = button(QStringLiteral("Panel layout"));
+        check(panelLayout && button(QStringLiteral("Pill shortcut")) &&
               !button(QStringLiteral("Low battery alert")), "keep common controls on Settings and group battery alerts");
+        panelLayout->click();
+        wait(120);
+        check(button(QStringLiteral("Settings columns")), "expanding Panel layout exposes Settings columns");
         auto *alerts = button(QStringLiteral("Open alerts"));
         check(alerts, "open the Alerts category");
         alerts->click();
@@ -4806,6 +5008,10 @@ int main(int argc, char **argv)
             check(all, "the normal control center opens full settings");
             all->click();
             wait(405);
+            if (auto *adv = buttonNamed(QStringLiteral("Advanced settings")); adv && !adv->isChecked()) {
+                adv->click();
+                wait(120);
+            }
             const auto name = QStringLiteral("Replay welcome animation");
             auto *replayButton = buttonNamed(name);
             check(replayButton, "full settings expose the replay action");
@@ -4970,6 +5176,10 @@ int main(int argc, char **argv)
             check(all, "Control center opens full settings");
             all->click();
             wait(390);
+            if (auto *adv = wakeButton(QStringLiteral("Advanced settings")); adv && !adv->isChecked()) {
+                adv->click();
+                wait(120);
+            }
             auto *replay = wakeButton(QStringLiteral("Replay wake greeting"));
             check(replay && wakeButton(QStringLiteral("Replay welcome animation")), "both replay actions are in Settings");
             scrollTo(replay);
